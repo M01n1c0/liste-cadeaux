@@ -1,0 +1,85 @@
+rules_version = '2';
+
+// Règles de sécurité de la liste de cadeaux.
+// Principe : tout le monde voit tout, SAUF la personne qui reçoit :
+//  - elle ne voit pas les idées que les autres ont ajoutées pour elle ;
+//  - elle ne voit pas qui a réservé ou acheté ses cadeaux.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function isMember() {
+      return signedIn() && exists(/databases/$(database)/documents/users/$(me()));
+    }
+    function isUser(id) {
+      return exists(/databases/$(database)/documents/users/$(id));
+    }
+    function familyCode() {
+      return get(/databases/$(database)/documents/meta/access).data.code;
+    }
+    function okText(v, max) { return v is string && v.size() <= max; }
+
+    // Le code famille : lisible par personne (les règles le lisent quand même).
+    match /meta/{doc} {
+      allow read, write: if false;
+    }
+
+    // Les membres de la famille.
+    match /users/{userId} {
+      allow read: if isMember() || (signedIn() && userId == me());
+      allow create: if signedIn() && userId == me()
+        && request.resource.data.keys().hasOnly(['name', 'code', 'createdAt'])
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 40
+        && request.resource.data.code == familyCode();
+      allow update: if isMember() && userId == me()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name'])
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 40;
+      allow delete: if false;
+    }
+
+    // Les cadeaux (idées).
+    function validGift(d) {
+      return d.keys().hasOnly(['title', 'link', 'price', 'note', 'recipientUid', 'addedBy', 'createdAt'])
+        && d.title is string && d.title.size() > 0 && d.title.size() <= 120
+        && okText(d.link, 600) && okText(d.price, 30) && okText(d.note, 600)
+        && d.addedBy == me();
+    }
+
+    match /gifts/{giftId} {
+      allow read: if isMember()
+        && (resource.data.recipientUid != me() || resource.data.addedBy == me());
+      allow create: if isMember()
+        && validGift(request.resource.data)
+        && isUser(request.resource.data.recipientUid);
+      allow update: if isMember()
+        && resource.data.addedBy == me()
+        && validGift(request.resource.data)
+        && request.resource.data.recipientUid == resource.data.recipientUid;
+      allow delete: if isMember() && resource.data.addedBy == me();
+    }
+
+    // Les réservations / achats. Un seul par cadeau (l'id = celui du cadeau).
+    function validClaim(d, giftId) {
+      return d.keys().hasOnly(['status', 'byUid', 'recipientUid', 'updatedAt'])
+        && d.status in ['reserved', 'bought']
+        && d.byUid == me()
+        && d.recipientUid != me()
+        && d.recipientUid == get(/databases/$(database)/documents/gifts/$(giftId)).data.recipientUid;
+    }
+
+    match /claims/{giftId} {
+      allow read: if isMember()
+        && (resource.data.recipientUid != me() || resource.data.byUid == me());
+      allow create: if isMember() && validClaim(request.resource.data, giftId);
+      allow update: if isMember()
+        && resource.data.byUid == me()
+        && validClaim(request.resource.data, giftId);
+      allow delete: if isMember() && resource.data.byUid == me();
+    }
+  }
+}

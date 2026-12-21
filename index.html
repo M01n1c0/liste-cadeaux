@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Liste de cadeaux</title>
+<meta name="theme-color" content="#a3162a">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;800&family=Nunito:wght@400;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="wrap top-in">
+    <h1 id="site-title">Liste de cadeaux</h1>
+    <div id="who" class="who" hidden>
+      <span id="who-name"></span>
+      <button id="btn-rename" class="ghost small" type="button">Modifier mon prénom</button>
+      <button id="btn-logout" class="ghost small" type="button">Déconnexion</button>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <p id="loading" class="center muted">Chargement…</p>
+
+  <!-- Connexion -->
+  <section id="view-auth" class="card narrow" hidden>
+    <h2>Connexion</h2>
+    <p class="muted">Connecte-toi pour voir les listes de la famille.</p>
+    <button id="btn-google" class="primary wide" type="button">Continuer avec Google</button>
+    <div class="sep"><span>ou avec un e-mail</span></div>
+    <form id="form-email">
+      <label>E-mail <input id="auth-email" type="email" autocomplete="email" required></label>
+      <label>Mot de passe <input id="auth-pass" type="password" autocomplete="current-password" minlength="6" required></label>
+      <div class="row">
+        <button class="primary" type="submit">Se connecter</button>
+        <button id="btn-signup" class="secondary" type="button">Créer un compte</button>
+      </div>
+      <button id="btn-reset" class="link" type="button">Mot de passe oublié ?</button>
+    </form>
+  </section>
+
+  <!-- Rejoindre la famille -->
+  <section id="view-join" class="card narrow" hidden>
+    <h2>Bienvenue !</h2>
+    <p class="muted">Dernière étape : indique ton prénom et le code famille que l'organisateur t'a donné.</p>
+    <form id="form-join">
+      <label>Ton prénom <input id="join-name" maxlength="40" autocomplete="given-name" required></label>
+      <label>Code famille <input id="join-code" autocomplete="off" required></label>
+      <button class="primary wide" type="submit">Rejoindre</button>
+    </form>
+  </section>
+
+  <!-- Application -->
+  <section id="view-app" hidden>
+    <nav id="people" class="people scroll" aria-label="Personnes"></nav>
+    <div id="panel"></div>
+  </section>
+</main>
+
+<!-- Ajout / modification d'un cadeau -->
+<dialog id="dlg-gift">
+  <form id="form-gift" method="dialog">
+    <h2 id="dlg-title">Ajouter une idée</h2>
+    <p id="dlg-hint" class="hint"></p>
+    <label>Cadeau <input id="g-title" maxlength="120" required placeholder="Ex. : Un livre de cuisine"></label>
+    <label>Lien (facultatif) <input id="g-link" type="url" maxlength="600" placeholder="https://…"></label>
+    <label>Prix indicatif (facultatif) <input id="g-price" maxlength="30" placeholder="Ex. : 25 €"></label>
+    <label>Précisions (facultatif) <textarea id="g-note" maxlength="600" rows="3" placeholder="Taille, couleur, modèle…"></textarea></label>
+    <div class="row end">
+      <button id="g-cancel" class="secondary" type="button">Annuler</button>
+      <button class="primary" type="submit">Enregistrer</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Confirmation -->
+<dialog id="dlg-confirm">
+  <form method="dialog">
+    <p id="confirm-text"></p>
+    <div class="row end">
+      <button class="secondary" value="no">Annuler</button>
+      <button class="danger" value="yes">Confirmer</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Modifier son prénom -->
+<dialog id="dlg-rename">
+  <form id="form-rename" method="dialog">
+    <h2>Mon prénom</h2>
+    <label>Prénom <input id="rename-input" maxlength="40" required></label>
+    <div class="row end">
+      <button id="rename-cancel" class="secondary" type="button">Annuler</button>
+      <button class="primary" type="submit">Enregistrer</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

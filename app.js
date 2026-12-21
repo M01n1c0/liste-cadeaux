@@ -6,7 +6,8 @@ import {
 } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js";
 import {
   getFirestore, collection, doc, getDoc, setDoc, updateDoc, deleteDoc, addDoc,
-  query, where, onSnapshot, serverTimestamp, connectFirestoreEmulator
+  query, where, onSnapshot, serverTimestamp, connectFirestoreEmulator,
+  arrayUnion, arrayRemove, deleteField, FieldPath
 } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
 import { firebaseConfig, siteTitle } from "./config.js";
 
@@ -32,9 +33,8 @@ import { firebaseConfig, siteTitle } from "./config.js";
   let selected = null;      // uid affiché, ou "achats"
   let gifts = [];           // cadeaux affichés
   let claims = {};          // giftId -> réservation
-  let myClaims = [];        // pour la vue "Mes achats"
+  let mine = {};            // vue "Mes achats" : claimId -> { claim, gift }
   let hideTaken = false;
-  let editing = null;       // cadeau en cours de modification
   let unsubMembers = null;
   let unsubPanel = [];
 
@@ -44,15 +44,58 @@ import { firebaseConfig, siteTitle } from "./config.js";
     for (const [k, v] of Object.entries(attrs)) {
       if (v == null || v === false) continue;
       if (k === "class") el.className = v;
+      else if (k === "style") el.style.cssText = v;
       else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
       else el.setAttribute(k, v === true ? "" : v);
     }
     for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid);
     return el;
   }
+  const SVGNS = "http://www.w3.org/2000/svg";
+  function svg(markup, cls) {
+    const t = document.createElementNS(SVGNS, "svg");
+    t.setAttribute("viewBox", "0 0 24 24");
+    t.setAttribute("aria-hidden", "true");
+    if (cls) t.setAttribute("class", cls);
+    t.innerHTML = markup; // contenu fixe, jamais de données
+    return t;
+  }
+  const ICON = {
+    edit: '<path d="M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>',
+    trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>',
+    bag: '<path d="M5 8h14l-1 12H6L5 8zM9 8V6a3 3 0 016 0v2" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round"/>'
+  };
+  const PALETTE = ["#b3122e", "#18493a", "#d9822b", "#2f5fa8", "#7b3fa0", "#0f7c80", "#b0447a", "#5b6b1e"];
+  function colorOf(uid) {
+    let x = 0;
+    for (const ch of String(uid)) x = (x * 31 + ch.charCodeAt(0)) >>> 0;
+    return PALETTE[x % PALETTE.length];
+  }
   const nameOf = uid => (members[uid] && members[uid].name) || "Quelqu'un";
-  const safeUrl = u => /^https?:\/\//i.test(u || "") ? u : null;
+  const nameOrMe = uid => uid === me ? "moi" : nameOf(uid);
+  function avatar(uid, size = "") {
+    return h("span", { class: "avatar " + size, style: "--c:" + colorOf(uid), "aria-hidden": "true" },
+      (nameOf(uid)[0] || "?").toUpperCase());
+  }
+  function giftArt(color) {
+    const s = document.createElementNS(SVGNS, "svg");
+    s.setAttribute("viewBox", "0 0 64 64");
+    s.setAttribute("class", "ph");
+    s.setAttribute("aria-hidden", "true");
+    s.innerHTML = '<rect x="10" y="26" width="44" height="30" rx="5" fill="' + color + '"/><rect x="6" y="17" width="52" height="12" rx="4" fill="' + color + '" opacity=".85"/><rect x="29" y="17" width="6" height="39" fill="#f2b705"/><path d="M32 17c-5-11-17-10-14-2 2 4 9 2 14 2zm0 0c5-11 17-10 14-2-2 4-9 2-14 2z" fill="none" stroke="#f2b705" stroke-width="3.5" stroke-linejoin="round"/>';
+    return s;
+  }
+  const safeUrl = u => /^https:\/\//i.test(u || "") ? u : null;
+  const safePhoto = p => /^data:image\/(jpeg|png|webp);base64,/.test(p || "") || /^https:\/\//i.test(p || "") ? p : null;
   const ts = d => (d.createdAt && d.createdAt.toMillis) ? d.createdAt.toMillis() : Date.now();
+  const EUR = new Intl.NumberFormat("fr-FR", { style: "currency", currency: "EUR" });
+  const money = n => EUR.format(Math.round((n || 0) * 100) / 100);
+  function parseAmount(s) {
+    if (s == null) return null;
+    const m = String(s).replace(/\s/g, "").replace(",", ".").match(/\d+(\.\d+)?/);
+    return m ? Math.round(parseFloat(m[0]) * 100) / 100 : null;
+  }
+  const host = u => { try { return new URL(u).hostname.replace(/^www\./, ""); } catch (e) { return "le site"; } };
 
   let toastTimer;
   function toast(msg) {
@@ -91,7 +134,8 @@ import { firebaseConfig, siteTitle } from "./config.js";
   function show(view) {
     $("loading").hidden = true;
     for (const v of ["auth", "join", "app"]) $("view-" + v).hidden = v !== view;
-    $("who").hidden = view === "auth";
+    $("who").hidden = view !== "app";
+    $("fab").hidden = true;
   }
 
   // ---------- Connexion ----------
@@ -104,22 +148,18 @@ import { firebaseConfig, siteTitle } from "./config.js";
       toast(errMsg(e));
     }
   });
-
   $("form-email").addEventListener("submit", async e => {
     e.preventDefault();
     try {
       await signInWithEmailAndPassword(auth, $("auth-email").value.trim(), $("auth-pass").value);
     } catch (err) { toast(errMsg(err)); }
   });
-
   $("btn-signup").addEventListener("click", async () => {
     const email = $("auth-email").value.trim(), pass = $("auth-pass").value;
     if (!email || pass.length < 6) return toast("Indique un e-mail et un mot de passe d'au moins 6 caractères.");
-    try {
-      await createUserWithEmailAndPassword(auth, email, pass);
-    } catch (err) { toast(errMsg(err)); }
+    try { await createUserWithEmailAndPassword(auth, email, pass); }
+    catch (err) { toast(errMsg(err)); }
   });
-
   $("btn-reset").addEventListener("click", async () => {
     const email = $("auth-email").value.trim();
     if (!email) return toast("Indique d'abord ton e-mail.");
@@ -129,7 +169,27 @@ import { firebaseConfig, siteTitle } from "./config.js";
     } catch (err) { toast(errMsg(err)); }
   });
 
+  // Menu "moi"
+  const menu = $("me-menu");
+  $("btn-me").addEventListener("click", e => {
+    e.stopPropagation();
+    menu.hidden = !menu.hidden;
+    $("btn-me").setAttribute("aria-expanded", String(!menu.hidden));
+  });
+  document.addEventListener("click", () => { menu.hidden = true; $("btn-me").setAttribute("aria-expanded", "false"); });
   $("btn-logout").addEventListener("click", () => signOut(auth));
+  $("btn-rename").addEventListener("click", () => {
+    $("rename-input").value = members[me] ? members[me].name : "";
+    $("dlg-rename").showModal();
+  });
+  $("rename-cancel").addEventListener("click", () => $("dlg-rename").close());
+  $("form-rename").addEventListener("submit", async e => {
+    e.preventDefault();
+    const name = $("rename-input").value.trim();
+    if (!name) return;
+    try { await updateDoc(doc(db, "users", me), { name }); $("dlg-rename").close(); }
+    catch (err) { toast(errMsg(err)); }
+  });
 
   $("form-join").addEventListener("submit", async e => {
     e.preventDefault();
@@ -144,27 +204,10 @@ import { firebaseConfig, siteTitle } from "./config.js";
     }
   });
 
-  $("btn-rename").addEventListener("click", () => {
-    $("rename-input").value = members[me] ? members[me].name : "";
-    $("dlg-rename").showModal();
-  });
-  $("rename-cancel").addEventListener("click", () => $("dlg-rename").close());
-  $("form-rename").addEventListener("submit", async e => {
-    e.preventDefault();
-    const name = $("rename-input").value.trim();
-    if (!name) return;
-    try {
-      await updateDoc(doc(db, "users", me), { name });
-      $("dlg-rename").close();
-    } catch (err) { toast(errMsg(err)); }
-  });
-
   onAuthStateChanged(auth, async user => {
     stopAll();
     if (!user) { me = null; return show("auth"); }
     me = user.uid;
-    $("who-name").textContent = user.displayName || user.email || "";
-    $("btn-rename").hidden = true;
     try {
       const snap = await getDoc(doc(db, "users", me));
       if (snap.exists()) startApp();
@@ -188,18 +231,18 @@ import { firebaseConfig, siteTitle } from "./config.js";
   function stopPanel() {
     unsubPanel.forEach(u => u());
     unsubPanel = [];
-    gifts = []; claims = {}; myClaims = [];
+    gifts = []; claims = {}; mine = {};
   }
 
   // ---------- Application ----------
   function startApp() {
     show("app");
-    $("btn-rename").hidden = false;
     let first = true;
     unsubMembers = onSnapshot(collection(db, "users"), snap => {
       members = {};
       snap.forEach(d => { members[d.id] = { name: d.data().name }; });
-      if (members[me]) $("who-name").textContent = members[me].name;
+      $("who-name").textContent = nameOf(me);
+      $("me-avatar").replaceWith(Object.assign(avatar(me, "sm"), { id: "me-avatar" }));
       if (first) { first = false; select(location.hash === "#mes-achats" ? "achats" : me); }
       else { renderPeople(); renderPanel(); }
     }, err => toast(errMsg(err)));
@@ -208,13 +251,11 @@ import { firebaseConfig, siteTitle } from "./config.js";
   function renderPeople() {
     const ids = Object.keys(members).sort((a, b) =>
       a === me ? -1 : b === me ? 1 : nameOf(a).localeCompare(nameOf(b), "fr"));
-    const nav = $("people");
-    nav.replaceChildren(
-      ...ids.map(id => h("button", {
-        type: "button", class: id === me ? "me-chip" : null,
-        "aria-pressed": String(selected === id), onclick: () => select(id)
-      }, nameOf(id))),
-      h("button", { type: "button", "aria-pressed": String(selected === "achats"), onclick: () => select("achats") }, "Mes achats")
+    $("people").replaceChildren(
+      ...ids.map(id => h("button", { type: "button", "aria-pressed": String(selected === id), onclick: () => select(id) },
+        avatar(id), h("span", {}, id === me ? "Ma liste" : nameOf(id)))),
+      h("button", { type: "button", "aria-pressed": String(selected === "achats"), onclick: () => select("achats") },
+        h("span", { class: "avatar bag", "aria-hidden": "true" }, svg(ICON.bag)), h("span", {}, "Mes achats"))
     );
   }
 
@@ -225,19 +266,22 @@ import { firebaseConfig, siteTitle } from "./config.js";
     renderPeople();
     const fail = err => toast(errMsg(err));
     if (id === "achats") {
-      unsubPanel.push(onSnapshot(query(collection(db, "claims"), where("byUid", "==", me)), async snap => {
-        const list = await Promise.all(snap.docs.map(async c => {
-          let gift = null;
-          try {
-            const g = await getDoc(doc(db, "gifts", c.id));
-            if (g.exists()) gift = { id: g.id, ...g.data() };
-          } catch (e) { /* cadeau supprimé ou inaccessible */ }
-          return { id: c.id, claim: c.data(), gift };
+      const giftCache = {};
+      const onClaims = key => async snap => {
+        for (const k of Object.keys(mine)) if (mine[k].src === key && !snap.docs.some(d => d.id === k)) delete mine[k];
+        await Promise.all(snap.docs.map(async c => {
+          if (!(c.id in giftCache)) {
+            try {
+              const g = await getDoc(doc(db, "gifts", c.id));
+              giftCache[c.id] = g.exists() ? { id: g.id, ...g.data() } : null;
+            } catch (e) { giftCache[c.id] = null; }
+          }
+          mine[c.id] = { id: c.id, claim: c.data(), gift: giftCache[c.id], src: key };
         }));
-        if (selected !== "achats") return;
-        myClaims = list;
-        renderPanel();
-      }, fail));
+        if (selected === "achats") renderPanel();
+      };
+      unsubPanel.push(onSnapshot(query(collection(db, "claims"), where("byUid", "==", me)), onClaims("by"), fail));
+      unsubPanel.push(onSnapshot(query(collection(db, "claims"), where("people", "array-contains", me)), onClaims("in"), fail));
     } else if (id === me) {
       unsubPanel.push(onSnapshot(query(collection(db, "gifts"), where("recipientUid", "==", me), where("addedBy", "==", me)), snap => {
         gifts = snap.docs.map(d => ({ id: d.id, ...d.data() }));
@@ -254,26 +298,69 @@ import { firebaseConfig, siteTitle } from "./config.js";
         renderPanel();
       }, fail));
     }
+    $("fab").hidden = id === "achats";
     renderPanel();
   }
+  $("fab").addEventListener("click", () => { if (selected && selected !== "achats") openGift(selected); });
 
-  function giftBody(g) {
+  function renderPanel() {
+    const put = parts => $("panel").replaceChildren(...[parts].flat(3).filter(x => x != null && x !== false));
+    if (selected === "achats") return put(renderPurchases());
+    if (selected === me) return put(renderMine());
+    if (selected && members[selected]) return put(renderOther(selected));
+    put([]);
+  }
+
+  // ---------- Cadeaux communs : calcul des parts ----------
+  const isGroup = c => !!(c && c.group);
+  const peopleOf = c => (c && c.people && c.people.length) ? c.people : (c ? [c.byUid] : []);
+  function split(c) {
+    const ppl = peopleOf(c);
+    const sh = c.shares || {};
+    const fixed = ppl.filter(u => sh[u] && typeof sh[u].amount === "number");
+    const sumFixed = fixed.reduce((s, u) => s + sh[u].amount, 0);
+    const flex = ppl.filter(u => !fixed.includes(u));
+    const total = typeof c.total === "number" ? c.total : null;
+    const each = total != null && flex.length ? Math.max(0, total - sumFixed) / flex.length : 0;
+    const parts = ppl.map(u => ({
+      uid: u,
+      amount: fixed.includes(u) ? sh[u].amount : each,
+      fixed: fixed.includes(u),
+      repaid: !!(sh[u] && sh[u].repaid)
+    }));
+    const covered = parts.reduce((s, p) => s + p.amount, 0);
+    return { parts, total, covered, missing: total != null ? Math.round((total - covered) * 100) / 100 : 0 };
+  }
+
+  // ---------- Cartes ----------
+  function picture(g, ribbon, secretLabel) {
+    const src = safePhoto(g.photo);
+    return h("div", { class: "pic", style: "background:" + colorOf(g.id) + "1f" },
+      src ? h("img", { src, alt: "", loading: "lazy" }) : giftArt(colorOf(g.recipientUid || g.id)),
+      ribbon ? h("span", { class: "ribbon", style: "--c:" + ribbon.color }, ribbon.text) : null,
+      secretLabel ? h("span", { class: "secret" }, secretLabel) : null);
+  }
+  function giftInfo(g) {
     const url = safeUrl(g.link);
     return [
-      h("div", { class: "g-top" },
+      h("div", { class: "t-row" },
         h("span", { class: "g-title" }, g.title),
         g.price ? h("span", { class: "g-price" }, g.price) : null),
       g.note ? h("p", { class: "g-note" }, g.note) : null,
-      url ? h("a", { class: "g-link", href: url, target: "_blank", rel: "noopener noreferrer" }, "Voir le lien ↗") : null
+      url ? h("a", { class: "g-link", href: url, target: "_blank", rel: "noopener noreferrer" }, "Voir sur " + host(url) + " ↗") : null
     ];
   }
-
-  function renderPanel() {
-    const panel = $("panel");
-    if (selected === "achats") return panel.replaceChildren(...renderPurchases());
-    if (selected === me) return panel.replaceChildren(...renderMine());
-    if (selected && members[selected]) return panel.replaceChildren(...renderOther(selected));
-    panel.replaceChildren();
+  function ownerTools(g, uid) {
+    return [
+      h("button", { class: "icon-btn", type: "button", title: "Modifier", "aria-label": "Modifier", onclick: () => openGift(uid, g) }, svg(ICON.edit)),
+      h("button", { class: "icon-btn", type: "button", title: "Supprimer", "aria-label": "Supprimer", onclick: () => removeGift(g) }, svg(ICON.trash))
+    ];
+  }
+  function emptyBox(text, btnText, onclick) {
+    return h("div", { class: "empty" },
+      h("span", { class: "gift", "aria-hidden": "true" }),
+      h("p", {}, text),
+      btnText ? h("button", { class: "primary", type: "button", onclick }, btnText) : null);
   }
 
   // Ma liste : je ne vois ni les statuts, ni les idées des autres pour moi.
@@ -282,154 +369,351 @@ import { firebaseConfig, siteTitle } from "./config.js";
     return [
       h("div", { class: "panel-head" },
         h("h2", {}, "Ma liste"),
-        h("button", { class: "primary", type: "button", onclick: () => openGift(me) }, "+ Ajouter une idée")),
-      h("p", { class: "intro" }, "Ajoute ici ce qui te ferait plaisir. Pour garder la surprise, tu ne verras pas ce qui est réservé ou acheté, ni les idées que les autres ajoutent pour toi."),
+        h("button", { class: "primary add-btn", type: "button", onclick: () => openGift(me) }, "+ Ajouter une idée")),
+      h("p", { class: "intro" }, "Ce qui te ferait plaisir. Pour garder la surprise, tu ne verras pas ce qui est réservé, ni les idées que les autres ajoutent pour toi."),
       list.length
-        ? h("ul", { class: "list" }, list.map(g => h("li", { class: "gift" },
-            giftBody(g),
-            h("div", { class: "g-actions" },
-              h("button", { class: "secondary", type: "button", onclick: () => openGift(me, g) }, "Modifier"),
-              h("button", { class: "secondary", type: "button", onclick: () => removeGift(g) }, "Supprimer")))))
-        : h("div", { class: "empty" }, "Ta liste est vide pour l'instant. Ajoute ta première idée !")
+        ? h("ul", { class: "grid" }, list.map(g => h("li", { class: "gift-card" },
+            picture(g),
+            h("div", { class: "body" }, giftInfo(g), h("div", { class: "actions" }, ownerTools(g, me))))))
+        : emptyBox("Ta liste est vide pour l'instant.", "Ajouter ma première idée", () => openGift(me))
     ];
   }
 
-  function statusOf(g) {
+  function stateOf(g) {
     const c = claims[g.id];
     if (!c) return "free";
     return c.status === "bought" ? "bought" : "reserved";
+  }
+
+  function poolBlock(g, c) {
+    const s = split(c);
+    const rows = s.parts.map(p => h("div", { class: "who-row" },
+      avatar(p.uid, "xs"),
+      h("span", {}, nameOrMe(p.uid) + (p.uid === c.byUid ? " · paie en magasin" : "")),
+      h("span", { class: "amt" }, s.total != null ? money(p.amount) : "")));
+    const pct = s.total ? Math.min(100, Math.round(s.covered / s.total * 100)) : 0;
+    return h("div", { class: "pool" },
+      h("div", { class: "pool-top" },
+        h("span", {}, "Cadeau commun · " + s.parts.length + " participant" + (s.parts.length > 1 ? "s" : "")),
+        h("span", {}, s.total != null ? money(s.total) : "Prix à définir")),
+      s.total ? h("div", { class: "bar", role: "img", "aria-label": pct + " % couvert" }, h("i", { style: "width:" + pct + "%" })) : null,
+      rows,
+      s.missing > 0.009 ? h("div", { class: "warn" }, "Il manque " + money(s.missing) + " : chacun a fixé son montant.") : null,
+      s.missing < -0.009 ? h("div", { class: "warn" }, "Les participations dépassent le prix de " + money(-s.missing) + ".") : null);
   }
 
   function renderOther(uid) {
     const name = nameOf(uid);
     let list = gifts.slice().sort((a, b) => ts(a) - ts(b));
     const counts = { free: 0, reserved: 0, bought: 0 };
-    list.forEach(g => counts[statusOf(g)]++);
-    if (hideTaken) list = list.filter(g => statusOf(g) === "free" || (claims[g.id] && claims[g.id].byUid === me));
+    list.forEach(g => counts[stateOf(g)]++);
+    if (hideTaken) list = list.filter(g => {
+      const c = claims[g.id];
+      return !c || c.byUid === me || peopleOf(c).includes(me) || (isGroup(c) && c.status !== "bought");
+    });
 
     const items = list.map(g => {
-      const st = statusOf(g), c = claims[g.id];
-      const mine = c && c.byUid === me;
-      const label = st === "free" ? "Disponible"
-        : (st === "bought" ? "Acheté par " : "Réservé par ") + (mine ? "moi" : nameOf(c.byUid));
+      const st = stateOf(g), c = claims[g.id];
+      const group = isGroup(c);
+      const inGroup = c && peopleOf(c).includes(me);
+      const owner = c && c.byUid === me;
+      let ribbon = null;
       const actions = [];
       if (st === "free") {
-        actions.push(h("button", { class: "primary", type: "button", onclick: () => claim(g, "reserved") }, "Je le réserve"));
-        actions.push(h("button", { class: "secondary", type: "button", onclick: () => claim(g, "bought") }, "Je l'ai acheté"));
-      } else if (mine && st === "reserved") {
-        actions.push(h("button", { class: "primary", type: "button", onclick: () => claim(g, "bought") }, "Je l'ai acheté"));
-        actions.push(h("button", { class: "secondary", type: "button", onclick: () => unclaim(g) }, "Annuler ma réservation"));
-      } else if (mine && st === "bought") {
-        actions.push(h("button", { class: "secondary", type: "button", onclick: () => unclaim(g) }, "Finalement non acheté"));
+        actions.push(h("button", { class: "primary", type: "button", onclick: () => reserveSolo(g) }, "Je m'en occupe"));
+        actions.push(h("button", { class: "green", type: "button", onclick: () => openGroup("create", g) }, "À plusieurs"));
+      } else if (group) {
+        ribbon = st === "bought"
+          ? { text: "Acheté · commun", color: "var(--ok)" }
+          : { text: "Cadeau commun", color: "var(--pine)" };
+        if (owner) {
+          if (st !== "bought") actions.push(h("button", { class: "primary", type: "button", onclick: () => setStatus(g, "bought") }, "C'est acheté"));
+          actions.push(h("button", { class: "secondary", type: "button", onclick: () => openGroup("total", g) }, "Prix total"));
+          actions.push(h("button", { class: "secondary", type: "button", onclick: () => openGroup("mine", g) }, "Ma part"));
+          if (st === "bought") actions.push(h("button", { class: "secondary", type: "button", onclick: () => setStatus(g, "reserved") }, "Pas encore acheté"));
+          actions.push(h("button", { class: "link", type: "button", onclick: () => unclaim(g, true) }, "Annuler"));
+        } else if (inGroup) {
+          actions.push(h("button", { class: "secondary", type: "button", onclick: () => openGroup("mine", g) }, "Ma part"));
+          actions.push(h("button", { class: "link", type: "button", onclick: () => leaveGroup(g) }, "Me retirer"));
+        } else if (st !== "bought") {
+          actions.push(h("button", { class: "green", type: "button", onclick: () => openGroup("join", g) }, "Je participe"));
+        }
+      } else {
+        ribbon = { text: (st === "bought" ? "Acheté par " : "Réservé par ") + nameOrMe(c.byUid), color: st === "bought" ? "var(--ok)" : "#c27700" };
+        if (owner && st === "reserved") {
+          actions.push(h("button", { class: "primary", type: "button", onclick: () => setStatus(g, "bought") }, "C'est acheté"));
+          actions.push(h("button", { class: "green", type: "button", onclick: () => openGroup("create", g) }, "Passer à plusieurs"));
+          actions.push(h("button", { class: "link", type: "button", onclick: () => unclaim(g) }, "Annuler"));
+        } else if (owner) {
+          actions.push(h("button", { class: "secondary", type: "button", onclick: () => setStatus(g, "reserved") }, "Pas encore acheté"));
+        }
       }
-      if (g.addedBy === me) {
-        actions.push(h("button", { class: "secondary", type: "button", onclick: () => openGift(uid, g) }, "Modifier"));
-        actions.push(h("button", { class: "secondary", type: "button", onclick: () => removeGift(g) }, "Supprimer"));
-      }
-      const secret = g.addedBy !== uid;
-      return h("li", { class: "gift st-" + st },
-        giftBody(g),
-        h("div", { class: "g-meta" },
-          h("span", { class: "status st-" + st }, label),
-          secret ? [" · ", h("span", { class: "secret" }, "Idée de " + (g.addedBy === me ? "moi" : nameOf(g.addedBy)) + ", invisible pour " + name)] : null),
-        actions.length ? h("div", { class: "g-actions" }, actions) : null);
+      if (g.addedBy === me) actions.push(...ownerTools(g, uid));
+      const secret = g.addedBy !== uid ? "Idée de " + nameOrMe(g.addedBy) + " · secrète" : null;
+      return h("li", { class: "gift-card" + (st === "bought" ? " bought" : "") },
+        picture(g, ribbon, secret),
+        h("div", { class: "body" },
+          giftInfo(g),
+          group ? poolBlock(g, c) : null,
+          actions.length ? h("div", { class: "actions" }, actions) : null));
     });
 
     const filter = h("input", { type: "checkbox", id: "hide-taken", onchange: e => { hideTaken = e.target.checked; renderPanel(); } });
     filter.checked = hideTaken;
-
     return [
       h("div", { class: "panel-head" },
-        h("h2", {}, "Liste de " + name),
-        h("button", { class: "primary", type: "button", onclick: () => openGift(uid) }, "+ Suggérer une idée")),
-      h("p", { class: "intro" }, name + " ne voit pas ce qui est réservé ou acheté, ni les idées que vous ajoutez ici."),
-      h("p", { class: "stats" },
-        h("span", {}, h("b", {}, String(counts.free)), "disponible" + (counts.free > 1 ? "s" : "")),
-        h("span", {}, h("b", {}, String(counts.reserved)), "réservé" + (counts.reserved > 1 ? "s" : "")),
-        h("span", {}, h("b", {}, String(counts.bought)), "acheté" + (counts.bought > 1 ? "s" : ""))),
-      gifts.length ? h("label", { class: "filter", for: "hide-taken" }, filter, "Masquer ce que les autres ont déjà pris") : null,
+        h("h2", {}, "Pour " + name),
+        h("button", { class: "primary add-btn", type: "button", onclick: () => openGift(uid) }, "+ Suggérer une idée")),
+      h("p", { class: "intro" }, name + " ne voit ni ce qui est réservé, ni les idées que vous ajoutez ici."),
+      gifts.length ? h("div", { class: "chips" },
+        h("span", { class: "chip" }, h("i", { class: "dot", style: "--c:var(--gold)" }), h("b", {}, String(counts.free)), "à prendre"),
+        h("span", { class: "chip" }, h("i", { class: "dot", style: "--c:#c27700" }), h("b", {}, String(counts.reserved)), "en cours"),
+        h("span", { class: "chip" }, h("i", { class: "dot", style: "--c:var(--ok)" }), h("b", {}, String(counts.bought)), "acheté" + (counts.bought > 1 ? "s" : "")),
+        h("label", { class: "toggle chip", for: "hide-taken" }, filter, "Masquer ce qui est pris")) : null,
       items.length
-        ? h("ul", { class: "list" }, items)
-        : h("div", { class: "empty" }, gifts.length ? "Tout a déjà été pris !" : name + " n'a encore rien ajouté. Tu peux suggérer une idée.")
+        ? h("ul", { class: "grid" }, items)
+        : gifts.length
+          ? emptyBox("Tout a déjà été pris !")
+          : emptyBox(name + " n'a encore rien ajouté.", "Suggérer une idée", () => openGift(uid))
     ];
   }
 
+  // ---------- Mes achats et comptes ----------
   function renderPurchases() {
-    const list = myClaims.slice().sort((a, b) =>
-      nameOf(a.claim.recipientUid).localeCompare(nameOf(b.claim.recipientUid), "fr"));
-    const todo = list.filter(x => x.claim.status === "reserved").length;
+    const all = Object.values(mine);
+    const debts = [];
+    for (const x of all) {
+      const c = x.claim;
+      if (!isGroup(c) || typeof c.total !== "number") continue;
+      for (const p of split(c).parts) {
+        if (p.uid === c.byUid || p.amount <= 0) continue;
+        if (c.byUid === me || p.uid === me) debts.push({ x, p, payer: c.byUid });
+      }
+    }
+    const owedToMe = debts.filter(d => d.payer === me && !d.p.repaid).reduce((s, d) => s + d.p.amount, 0);
+    const iOwe = debts.filter(d => d.p.uid === me && !d.p.repaid).reduce((s, d) => s + d.p.amount, 0);
+    const label = x => x.gift ? x.gift.title : "un cadeau retiré de la liste";
+
+    const debtRows = debts
+      .sort((a, b) => Number(a.p.repaid) - Number(b.p.repaid))
+      .map(d => {
+        const mineToGet = d.payer === me;
+        const txt = mineToGet
+          ? nameOf(d.p.uid) + " te doit"
+          : "Tu dois à " + nameOf(d.payer);
+        return h("li", { class: "debt " + (mineToGet ? "owed" : "owe") + (d.p.repaid ? " paid" : "") },
+          avatar(mineToGet ? d.p.uid : d.payer, "sm"),
+          h("div", { class: "txt" }, h("b", {}, txt),
+            h("small", {}, label(d.x) + " pour " + nameOf(d.x.claim.recipientUid) + (d.p.repaid ? " · remboursé" : ""))),
+          h("span", { class: "amt" }, money(d.p.amount)),
+          mineToGet
+            ? h("button", { class: d.p.repaid ? "secondary" : "green", type: "button", onclick: () => toggleRepaid(d.x.id, d.p.uid, !d.p.repaid) },
+                d.p.repaid ? "Annuler" : "Remboursé")
+            : null);
+      });
+
+    const toBuy = all.filter(x => x.claim.byUid === me && x.claim.status !== "bought");
+    const bought = all.filter(x => x.claim.byUid === me && x.claim.status === "bought");
+    const joined = all.filter(x => x.claim.byUid !== me);
+    const card = x => {
+      const c = x.claim, g = x.gift;
+      const st = c.status === "bought" ? "bought" : "reserved";
+      const actions = [];
+      if (c.byUid === me && g) {
+        if (st === "reserved") actions.push(h("button", { class: "primary", type: "button", onclick: () => setStatus(g, "bought") }, "C'est acheté"));
+        else actions.push(h("button", { class: "secondary", type: "button", onclick: () => setStatus(g, "reserved") }, "Pas encore acheté"));
+      }
+      if (c.byUid === me) actions.push(h("button", { class: "link", type: "button", onclick: () => unclaim({ id: x.id }, isGroup(c)) }, "Annuler"));
+      else if (g) actions.push(h("button", { class: "link", type: "button", onclick: () => leaveGroup(g) }, "Me retirer"));
+      const ribbon = { text: "Pour " + nameOf(c.recipientUid), color: colorOf(c.recipientUid) };
+      return h("li", { class: "gift-card" + (st === "bought" ? " bought" : "") },
+        g ? picture(g, ribbon) : h("div", { class: "pic" }, giftArt("#999")),
+        h("div", { class: "body" },
+          g ? giftInfo(g) : h("span", { class: "g-title" }, "Cadeau retiré de la liste"),
+          isGroup(c) ? poolBlock(g || { id: x.id }, c) : null,
+          h("div", { class: "actions" }, actions)));
+    };
+    const section = (title, list) => list.length ? [h("h3", { class: "section-title" }, title), h("ul", { class: "grid" }, list.map(card))] : [];
+
     return [
       h("div", { class: "panel-head" }, h("h2", {}, "Mes achats")),
-      h("p", { class: "intro" }, list.length
-        ? "Les cadeaux que tu as réservés ou achetés. Encore " + todo + " à acheter."
-        : "Tu n'as encore rien réservé. Va sur la liste de quelqu'un pour choisir un cadeau."),
-      list.length ? h("ul", { class: "list" }, list.map(x => {
-        const st = x.claim.status === "bought" ? "bought" : "reserved";
-        const g = x.gift;
-        const ref = g || { id: x.id };
-        return h("li", { class: "gift st-" + st },
-          g ? giftBody(g) : h("div", { class: "g-title" }, "Cadeau retiré de la liste"),
-          h("div", { class: "g-meta" },
-            h("span", { class: "status st-" + st }, st === "bought" ? "Acheté" : "Réservé, à acheter"),
-            " · pour " + nameOf(x.claim.recipientUid)),
-          h("div", { class: "g-actions" },
-            g && st === "reserved" ? h("button", { class: "primary", type: "button", onclick: () => claim(g, "bought") }, "Je l'ai acheté") : null,
-            h("button", { class: "secondary", type: "button", onclick: () => unclaim(ref) }, st === "bought" ? "Finalement non acheté" : "Annuler ma réservation")));
-      })) : null
+      all.length ? null : emptyBox("Tu n'as encore rien réservé. Va sur la liste de quelqu'un pour choisir un cadeau."),
+      debts.length ? [
+        h("h3", { class: "section-title" }, "Les comptes"),
+        h("div", { class: "chips" },
+          h("span", { class: "chip" }, "On te doit ", h("b", {}, money(owedToMe))),
+          h("span", { class: "chip" }, "Tu dois ", h("b", {}, money(iOwe)))),
+        h("ul", { class: "debts" }, debtRows)
+      ] : null,
+      section("À acheter (" + toBuy.length + ")", toBuy),
+      section("Je participe", joined),
+      section("Déjà acheté", bought)
     ];
   }
 
-  // ---------- Actions ----------
-  async function claim(g, status) {
-    try {
-      await setDoc(doc(db, "claims", g.id), {
-        status, byUid: me, recipientUid: g.recipientUid, updatedAt: serverTimestamp()
-      });
-      toast(status === "bought" ? "Noté comme acheté." : "Réservé ! Il est dans « Mes achats ».");
-    } catch (err) {
-      toast(err.code === "permission-denied" ? "Quelqu'un vient de le prendre." : errMsg(err));
-    }
+  // ---------- Actions sur les réservations ----------
+  const claimRef = id => doc(db, "claims", id);
+  async function run(p, ok, denied) {
+    try { await p; if (ok) toast(ok); }
+    catch (err) { toast(err.code === "permission-denied" && denied ? denied : errMsg(err)); }
+  }
+  function reserveSolo(g) {
+    return run(setDoc(claimRef(g.id), {
+      status: "reserved", byUid: me, recipientUid: g.recipientUid, updatedAt: serverTimestamp(),
+      group: false, people: [me], shares: {}
+    }), "Réservé ! Retrouve-le dans « Mes achats ».", "Quelqu'un vient de le prendre.");
+  }
+  function setStatus(g, status) {
+    return run(updateDoc(claimRef(g.id), { status, updatedAt: serverTimestamp() }),
+      status === "bought" ? "Bravo, c'est noté comme acheté !" : "C'est noté.");
+  }
+  async function unclaim(g, group) {
+    const text = group
+      ? "Annuler le cadeau commun ? Les participations seront supprimées."
+      : "Libérer ce cadeau ? Les autres pourront le prendre.";
+    if (!await confirmBox(text)) return;
+    run(deleteDoc(claimRef(g.id)));
+  }
+  async function leaveGroup(g) {
+    if (!await confirmBox("Te retirer de ce cadeau commun ?")) return;
+    run(updateDoc(claimRef(g.id), "people", arrayRemove(me), new FieldPath("shares", me), deleteField()), "Tu ne participes plus.");
+  }
+  function toggleRepaid(claimId, uid, value) {
+    return run(updateDoc(claimRef(claimId), new FieldPath("shares", uid, "repaid"), value));
   }
 
-  async function unclaim(g) {
-    if (!await confirmBox("Libérer ce cadeau ? Les autres pourront le prendre.")) return;
-    try { await deleteDoc(doc(db, "claims", g.id)); }
-    catch (err) { toast(errMsg(err)); }
+  // Boîte de dialogue des cadeaux communs : create | join | mine | total
+  let grp = null;
+  function currentClaim(g) {
+    return claims[g.id] || (mine[g.id] && mine[g.id].claim) || null;
   }
+  function openGroup(mode, g) {
+    grp = { mode, g };
+    const c = currentClaim(g);
+    const showTotal = mode === "create" || mode === "total";
+    const showAmount = mode !== "total";
+    $("grp-total-l").hidden = !showTotal;
+    $("grp-amount-l").hidden = !showAmount;
+    $("grp-total").value = showTotal ? String((c && c.total) ?? parseAmount(g.price) ?? "").replace(".", ",") : "";
+    const myShare = c && c.shares && c.shares[me];
+    $("grp-amount").value = myShare && typeof myShare.amount === "number" ? String(myShare.amount).replace(".", ",") : "";
+    const titles = { create: "Cadeau à plusieurs", join: "Je participe", mine: "Ma participation", total: "Prix total" };
+    $("grp-title").textContent = titles[mode];
+    $("grp-hint").textContent = mode === "create"
+      ? "Tu achètes le cadeau en magasin, les autres te remboursent leur part. Personne ne paie sur le site."
+      : mode === "join" ? nameOf(c.byUid) + " paie en magasin. Tu lui rembourseras ta part."
+      : mode === "total" ? "Le prix que tu as payé (ou vas payer). Les parts égales se recalculent toutes seules."
+      : "Laisse vide pour une part égale, ou indique un montant fixe.";
+    $("dlg-group").showModal();
+  }
+  $("grp-cancel").addEventListener("click", () => $("dlg-group").close());
+  $("form-group").addEventListener("submit", async e => {
+    e.preventDefault();
+    if (!grp) return;
+    const { mode, g } = grp;
+    const c = currentClaim(g);
+    const total = parseAmount($("grp-total").value);
+    const amtRaw = $("grp-amount").value.trim();
+    const amount = amtRaw ? parseAmount(amtRaw) : null;
+    if (amtRaw && amount == null) return toast("Montant invalide.");
+    const ref = claimRef(g.id);
+    let p;
+    if (mode === "create") {
+      p = setDoc(ref, {
+        status: "reserved", byUid: me, recipientUid: g.recipientUid, updatedAt: serverTimestamp(),
+        group: true, total: total ?? null, people: [me], shares: { [me]: { amount, repaid: false } }
+      });
+    } else if (mode === "total") {
+      p = updateDoc(ref, { total: total ?? null, updatedAt: serverTimestamp() });
+    } else {
+      const repaid = !!(c && c.shares && c.shares[me] && c.shares[me].repaid);
+      p = updateDoc(ref, "people", arrayUnion(me), new FieldPath("shares", me), { amount, repaid }, "updatedAt", serverTimestamp());
+    }
+    try {
+      await p;
+      $("dlg-group").close();
+      toast(mode === "create" ? "Cadeau commun créé ! Les autres peuvent participer." : mode === "join" ? "Merci, ta participation est notée." : "C'est noté.");
+    } catch (err) {
+      toast(err.code === "permission-denied" && mode === "create" ? "Quelqu'un vient de le prendre." : errMsg(err));
+    }
+  });
 
   async function removeGift(g) {
     if (!await confirmBox("Supprimer « " + g.title + " » ?")) return;
-    try { await deleteDoc(doc(db, "gifts", g.id)); toast("Supprimé."); }
-    catch (err) { toast(errMsg(err)); }
+    run(deleteDoc(doc(db, "gifts", g.id)), "Supprimé.");
   }
 
-  let giftFor = null;
+  // ---------- Ajout / modification d'un cadeau ----------
+  let giftFor = null, editing = null, photo = "";
+  function setPreview() {
+    const box = $("g-preview");
+    const src = safePhoto(photo);
+    box.replaceChildren(src ? h("img", { src, alt: "" }) : giftArt(colorOf(giftFor || "x")));
+    $("g-photo-del").hidden = !src;
+  }
   function openGift(uid, g = null) {
     giftFor = uid;
     editing = g;
-    $("dlg-title").textContent = g ? "Modifier l'idée" : (uid === me ? "Ajouter une idée" : "Idée pour " + nameOf(uid));
+    photo = g && g.photo ? g.photo : "";
+    $("dlg-title").textContent = g ? "Modifier l'idée" : (uid === me ? "Ajouter une idée" : "Une idée pour " + nameOf(uid));
     $("dlg-hint").textContent = uid === me ? "" : nameOf(uid) + " ne verra pas cette idée.";
     $("g-title").value = g ? g.title : "";
     $("g-link").value = g ? g.link : "";
     $("g-price").value = g ? g.price : "";
     $("g-note").value = g ? g.note : "";
+    $("g-file").value = "";
+    setPreview();
     $("dlg-gift").showModal();
-    $("g-title").focus();
   }
   $("g-cancel").addEventListener("click", () => $("dlg-gift").close());
+  $("g-photo-del").addEventListener("click", () => { photo = ""; setPreview(); });
+
+  // Réduit la photo (≈ 100 ko) pour la stocker directement dans la base.
+  async function compress(file) {
+    const url = URL.createObjectURL(file);
+    try {
+      const img = await new Promise((ok, ko) => { const i = new Image(); i.onload = () => ok(i); i.onerror = ko; i.src = url; });
+      for (const [max, q] of [[900, .75], [700, .65], [500, .6]]) {
+        const r = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+        const cv = document.createElement("canvas");
+        cv.width = Math.round(img.naturalWidth * r);
+        cv.height = Math.round(img.naturalHeight * r);
+        const ctx = cv.getContext("2d");
+        ctx.fillStyle = "#fff";
+        ctx.fillRect(0, 0, cv.width, cv.height);
+        ctx.drawImage(img, 0, 0, cv.width, cv.height);
+        const data = cv.toDataURL("image/jpeg", q);
+        if (data.length < 380000) return data;
+      }
+      throw new Error("trop grande");
+    } finally { URL.revokeObjectURL(url); }
+  }
+  $("g-file").addEventListener("change", async e => {
+    const f = e.target.files && e.target.files[0];
+    if (!f) return;
+    $("g-save").disabled = true;
+    try { photo = await compress(f); setPreview(); }
+    catch (err) { toast("Impossible de lire cette image."); }
+    finally { $("g-save").disabled = false; }
+  });
+
   $("form-gift").addEventListener("submit", async e => {
     e.preventDefault();
     const data = {
       title: $("g-title").value.trim(),
       link: $("g-link").value.trim(),
       price: $("g-price").value.trim(),
-      note: $("g-note").value.trim()
+      note: $("g-note").value.trim(),
+      photo: photo || ""
     };
     if (!data.title) return;
+    $("g-save").disabled = true;
     try {
       if (editing) await updateDoc(doc(db, "gifts", editing.id), data);
       else await addDoc(collection(db, "gifts"), { ...data, recipientUid: giftFor, addedBy: me, createdAt: serverTimestamp() });
       $("dlg-gift").close();
+      toast(editing ? "Modifié." : "Idée ajoutée !");
     } catch (err) { toast(errMsg(err)); }
+    finally { $("g-save").disabled = false; }
   });
 }

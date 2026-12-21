@@ -3,7 +3,7 @@ rules_version = '2';
 // Règles de sécurité de la liste de cadeaux.
 // Principe : tout le monde voit tout, SAUF la personne qui reçoit :
 //  - elle ne voit pas les idées que les autres ont ajoutées pour elle ;
-//  - elle ne voit pas qui a réservé ou acheté ses cadeaux.
+//  - elle ne voit pas qui a réservé, acheté ou participe à ses cadeaux.
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -19,6 +19,7 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/meta/access).data.code;
     }
     function okText(v, max) { return v is string && v.size() <= max; }
+    function okAmount(v) { return v == null || (v is number && v >= 0 && v < 100000); }
 
     // Le code famille : lisible par personne (les règles le lisent quand même).
     match /meta/{doc} {
@@ -42,11 +43,12 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Les cadeaux (idées).
+    // Les cadeaux (idées). La photo est une petite image compressée ou une adresse https.
     function validGift(d) {
-      return d.keys().hasOnly(['title', 'link', 'price', 'note', 'recipientUid', 'addedBy', 'createdAt'])
+      return d.keys().hasOnly(['title', 'link', 'price', 'note', 'photo', 'recipientUid', 'addedBy', 'createdAt'])
         && d.title is string && d.title.size() > 0 && d.title.size() <= 120
         && okText(d.link, 600) && okText(d.price, 30) && okText(d.note, 600)
+        && okText(d.get('photo', ''), 400000)
         && d.addedBy == me();
     }
 
@@ -64,21 +66,56 @@ service cloud.firestore {
     }
 
     // Les réservations / achats. Un seul par cadeau (l'id = celui du cadeau).
+    // byUid = la personne qui s'en occupe et paie en magasin.
+    // Cadeau commun : people = participants, shares = { uid: { amount, repaid } }.
     function validClaim(d, giftId) {
-      return d.keys().hasOnly(['status', 'byUid', 'recipientUid', 'updatedAt'])
+      return d.keys().hasOnly(['status', 'byUid', 'recipientUid', 'updatedAt', 'group', 'total', 'people', 'shares'])
         && d.status in ['reserved', 'bought']
         && d.byUid == me()
         && d.recipientUid != me()
-        && d.recipientUid == get(/databases/$(database)/documents/gifts/$(giftId)).data.recipientUid;
+        && d.recipientUid == get(/databases/$(database)/documents/gifts/$(giftId)).data.recipientUid
+        && d.get('group', false) is bool
+        && okAmount(d.get('total', null))
+        && d.get('people', [me()]) is list
+        && d.get('people', [me()]).size() <= 40
+        && me() in d.get('people', [me()])
+        && !(d.recipientUid in d.get('people', []))
+        && d.get('shares', {}) is map;
+    }
+
+    // Un participant (autre que l'organisateur) rejoint, modifie sa part ou se retire.
+    function editOwnShare() {
+      let before = resource.data;
+      let after = request.resource.data;
+      let oldShares = before.get('shares', {});
+      return before.get('group', false) == true
+        && before.recipientUid != me()
+        && after.diff(before).affectedKeys().hasOnly(['people', 'shares', 'updatedAt'])
+        && after.shares is map
+        && after.people is list
+        && after.people.size() <= 40
+        && after.shares.diff(oldShares).affectedKeys().hasOnly([me()])
+        && (
+          (me() in after.shares
+            && after.people.toSet() == before.people.toSet().union([me()].toSet())
+            && after.shares[me()].keys().hasOnly(['amount', 'repaid'])
+            && okAmount(after.shares[me()].get('amount', null))
+            && after.shares[me()].get('repaid', false) == oldShares.get(me(), {'repaid': false}).get('repaid', false))
+          ||
+          (!(me() in after.shares)
+            && after.people.toSet() == before.people.toSet().difference([me()].toSet()))
+        );
     }
 
     match /claims/{giftId} {
       allow read: if isMember()
-        && (resource.data.recipientUid != me() || resource.data.byUid == me());
+        && (resource.data.recipientUid != me()
+            || resource.data.byUid == me()
+            || me() in resource.data.get('people', []));
       allow create: if isMember() && validClaim(request.resource.data, giftId);
       allow update: if isMember()
-        && resource.data.byUid == me()
-        && validClaim(request.resource.data, giftId);
+        && ((resource.data.byUid == me() && validClaim(request.resource.data, giftId))
+            || editOwnShare());
       allow delete: if isMember() && resource.data.byUid == me();
     }
   }

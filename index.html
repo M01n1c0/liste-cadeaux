@@ -4,23 +4,30 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Liste de cadeaux</title>
-<meta name="theme-color" content="#a3162a">
+<meta name="theme-color" content="#b3122e">
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;800&family=Nunito:wght@400;600;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;700;800&family=Nunito:wght@400;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header class="top">
   <div class="wrap top-in">
-    <h1 id="site-title">Liste de cadeaux</h1>
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 64 64" aria-hidden="true"><rect x="10" y="26" width="44" height="30" rx="5" fill="#fff"/><rect x="6" y="17" width="52" height="12" rx="4" fill="#fff"/><rect x="29" y="17" width="6" height="39" fill="#f2b705"/><path d="M32 17c-5-11-17-10-14-2 2 4 9 2 14 2zm0 0c5-11 17-10 14-2-2 4-9 2-14 2z" fill="none" stroke="#f2b705" stroke-width="3.5" stroke-linejoin="round"/></svg>
+      <h1 id="site-title">Liste de cadeaux</h1>
+    </div>
     <div id="who" class="who" hidden>
-      <span id="who-name"></span>
-      <button id="btn-rename" class="ghost small" type="button">Modifier mon prénom</button>
-      <button id="btn-logout" class="ghost small" type="button">Déconnexion</button>
+      <button id="btn-me" class="me-btn" type="button" aria-haspopup="menu" aria-expanded="false">
+        <span id="me-avatar" class="avatar sm"></span><span id="who-name"></span>
+      </button>
+      <div id="me-menu" class="menu" role="menu" hidden>
+        <button id="btn-rename" type="button" role="menuitem">Modifier mon prénom</button>
+        <button id="btn-logout" type="button" role="menuitem">Se déconnecter</button>
+      </div>
     </div>
   </div>
 </header>
@@ -29,52 +36,88 @@
   <p id="loading" class="center muted">Chargement…</p>
 
   <!-- Connexion -->
-  <section id="view-auth" class="card narrow" hidden>
-    <h2>Connexion</h2>
-    <p class="muted">Connecte-toi pour voir les listes de la famille.</p>
-    <button id="btn-google" class="primary wide" type="button">Continuer avec Google</button>
-    <div class="sep"><span>ou avec un e-mail</span></div>
-    <form id="form-email">
-      <label>E-mail <input id="auth-email" type="email" autocomplete="email" required></label>
-      <label>Mot de passe <input id="auth-pass" type="password" autocomplete="current-password" minlength="6" required></label>
-      <div class="row">
-        <button class="primary" type="submit">Se connecter</button>
-        <button id="btn-signup" class="secondary" type="button">Créer un compte</button>
-      </div>
-      <button id="btn-reset" class="link" type="button">Mot de passe oublié ?</button>
-    </form>
+  <section id="view-auth" class="welcome" hidden>
+    <div class="welcome-art" aria-hidden="true">
+      <span class="gift g1"></span><span class="gift g2"></span><span class="gift g3"></span>
+    </div>
+    <div class="card narrow">
+      <h2>Les envies de toute la famille, au même endroit</h2>
+      <p class="muted">Chacun note ses idées, les autres s'organisent en secret. Fini les doublons.</p>
+      <button id="btn-google" class="primary wide" type="button">
+        <svg viewBox="0 0 48 48" width="20" height="20" aria-hidden="true"><path fill="#fff" d="M44.5 20H24v8.5h11.8C34.7 33.9 30.1 37 24 37c-7.2 0-13-5.8-13-13s5.8-13 13-13c3.1 0 5.9 1.1 8.1 2.9l6.4-6.4C34.6 4.1 29.6 2 24 2 11.8 2 2 11.8 2 24s9.8 22 22 22c11 0 21-8 21-22 0-1.3-.2-2.7-.5-4z"/></svg>
+        Continuer avec Google
+      </button>
+      <details class="email-box">
+        <summary>Ou avec une adresse e-mail</summary>
+        <form id="form-email">
+          <label>E-mail <input id="auth-email" type="email" autocomplete="email" required></label>
+          <label>Mot de passe <input id="auth-pass" type="password" autocomplete="current-password" minlength="6" required></label>
+          <div class="row">
+            <button class="primary" type="submit">Se connecter</button>
+            <button id="btn-signup" class="secondary" type="button">Créer un compte</button>
+          </div>
+          <button id="btn-reset" class="link" type="button">Mot de passe oublié ?</button>
+        </form>
+      </details>
+    </div>
   </section>
 
   <!-- Rejoindre la famille -->
   <section id="view-join" class="card narrow" hidden>
     <h2>Bienvenue !</h2>
-    <p class="muted">Dernière étape : indique ton prénom et le code famille que l'organisateur t'a donné.</p>
+    <p class="muted">Dernière étape : ton prénom et le code famille que l'organisateur t'a donné.</p>
     <form id="form-join">
       <label>Ton prénom <input id="join-name" maxlength="40" autocomplete="given-name" required></label>
       <label>Code famille <input id="join-code" autocomplete="off" required></label>
-      <button class="primary wide" type="submit">Rejoindre</button>
+      <button class="primary wide" type="submit">Rejoindre la famille</button>
     </form>
   </section>
 
   <!-- Application -->
   <section id="view-app" hidden>
-    <nav id="people" class="people scroll" aria-label="Personnes"></nav>
+    <nav id="people" class="people" aria-label="Personnes"></nav>
     <div id="panel"></div>
   </section>
 </main>
+
+<button id="fab" class="fab" type="button" hidden aria-label="Ajouter une idée">+</button>
 
 <!-- Ajout / modification d'un cadeau -->
 <dialog id="dlg-gift">
   <form id="form-gift" method="dialog">
     <h2 id="dlg-title">Ajouter une idée</h2>
     <p id="dlg-hint" class="hint"></p>
+    <div class="photo-pick">
+      <div id="g-preview" class="photo-preview"></div>
+      <div class="photo-btns">
+        <label class="secondary file-btn">Ajouter une photo<input id="g-file" type="file" accept="image/*"></label>
+        <button id="g-photo-del" class="link" type="button" hidden>Retirer la photo</button>
+        <p class="tiny muted">Une photo de ton téléphone, ou une capture du site.</p>
+      </div>
+    </div>
     <label>Cadeau <input id="g-title" maxlength="120" required placeholder="Ex. : Un livre de cuisine"></label>
-    <label>Lien (facultatif) <input id="g-link" type="url" maxlength="600" placeholder="https://…"></label>
-    <label>Prix indicatif (facultatif) <input id="g-price" maxlength="30" placeholder="Ex. : 25 €"></label>
-    <label>Précisions (facultatif) <textarea id="g-note" maxlength="600" rows="3" placeholder="Taille, couleur, modèle…"></textarea></label>
+    <div class="two">
+      <label>Prix indicatif <input id="g-price" maxlength="30" inputmode="decimal" placeholder="Ex. : 25 €"></label>
+      <label>Lien <input id="g-link" type="url" maxlength="600" placeholder="https://…"></label>
+    </div>
+    <label>Précisions <textarea id="g-note" maxlength="600" rows="2" placeholder="Taille, couleur, modèle…"></textarea></label>
     <div class="row end">
       <button id="g-cancel" class="secondary" type="button">Annuler</button>
-      <button class="primary" type="submit">Enregistrer</button>
+      <button id="g-save" class="primary" type="submit">Enregistrer</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Cadeau commun : montant total / ma part -->
+<dialog id="dlg-group">
+  <form id="form-group" method="dialog">
+    <h2 id="grp-title">Cadeau commun</h2>
+    <p id="grp-hint" class="hint"></p>
+    <label id="grp-total-l">Prix total payé en magasin <input id="grp-total" inputmode="decimal" placeholder="Ex. : 120"></label>
+    <label id="grp-amount-l">Ma participation <input id="grp-amount" inputmode="decimal" placeholder="Laisser vide = part égale"></label>
+    <div class="row end">
+      <button id="grp-cancel" class="secondary" type="button">Annuler</button>
+      <button class="primary" type="submit">Valider</button>
     </div>
   </form>
 </dialog>
@@ -82,7 +125,7 @@
 <!-- Confirmation -->
 <dialog id="dlg-confirm">
   <form method="dialog">
-    <p id="confirm-text"></p>
+    <p id="confirm-text" class="confirm-text"></p>
     <div class="row end">
       <button class="secondary" value="no">Annuler</button>
       <button class="danger" value="yes">Confirmer</button>

@@ -4,7 +4,7 @@ rules_version = '2';
 // Principe : tout le monde voit tout, SAUF la personne qui reçoit :
 //  - elle ne voit pas les idées que les autres ont ajoutées pour elle ;
 //  - elle ne voit pas qui a réservé, acheté ou participe à ses cadeaux,
-//    jusqu'à ce que le cadeau soit marqué « offert ».
+//    jusqu'à ce que le cadeau soit offert (le lendemain de la date prévue).
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -21,6 +21,12 @@ service cloud.firestore {
     }
     function okText(v, max) { return v is string && v.size() <= max; }
     function okAmount(v) { return v == null || (v is number && v >= 0 && v < 100000); }
+    // Un cadeau est révélé au destinataire une fois marqué offert,
+    // ou automatiquement le lendemain de la date prévue (revealAt).
+    function isRevealed(c) {
+      return c.status == 'given'
+        || (c.get('revealAt', null) is timestamp && c.revealAt <= request.time);
+    }
 
     // Le code famille : lisible par personne (les règles le lisent quand même).
     match /meta/{doc} {
@@ -59,7 +65,7 @@ service cloud.firestore {
         && (resource.data.recipientUid != me()
             || resource.data.addedBy == me()
             || (exists(/databases/$(database)/documents/claims/$(giftId))
-                && get(/databases/$(database)/documents/claims/$(giftId)).data.status == 'given'));
+                && isRevealed(get(/databases/$(database)/documents/claims/$(giftId)).data)));
       allow create: if isMember()
         && validGift(request.resource.data)
         && isUser(request.resource.data.recipientUid);
@@ -74,7 +80,7 @@ service cloud.firestore {
     // byUid = la personne qui s'en occupe et paie en magasin.
     // Cadeau commun : people = participants, shares = { uid: { amount, repaid } }.
     function validClaim(d, giftId) {
-      return d.keys().hasOnly(['status', 'byUid', 'recipientUid', 'updatedAt', 'group', 'total', 'people', 'shares'])
+      return d.keys().hasOnly(['status', 'byUid', 'recipientUid', 'updatedAt', 'group', 'total', 'people', 'shares', 'giveDate', 'revealAt'])
         && d.status in ['reserved', 'bought', 'given']
         && d.byUid == me()
         && d.recipientUid != me()
@@ -85,7 +91,9 @@ service cloud.firestore {
         && d.get('people', [me()]).size() <= 40
         && me() in d.get('people', [me()])
         && !(d.recipientUid in d.get('people', []))
-        && d.get('shares', {}) is map;
+        && d.get('shares', {}) is map
+        && okText(d.get('giveDate', ''), 10)
+        && (d.get('revealAt', null) == null || d.revealAt is timestamp);
     }
 
     // Un participant (autre que l'organisateur) rejoint, modifie sa part ou se retire.
@@ -117,7 +125,7 @@ service cloud.firestore {
         && (resource.data.recipientUid != me()
             || resource.data.byUid == me()
             || me() in resource.data.get('people', [])
-            || resource.data.status == 'given');
+            || isRevealed(resource.data));
       allow create: if isMember() && validClaim(request.resource.data, giftId);
       allow update: if isMember()
         && ((resource.data.byUid == me() && validClaim(request.resource.data, giftId))

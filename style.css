@@ -179,3 +179,11 @@ dialog h2{font-size:28px}
 .thanks{margin:0;font-weight:700;color:var(--ok)}
 .given-box{margin-top:28px}
 .given-box summary{cursor:pointer;font:800 22px/1.2 "Baloo 2",Nunito,sans-serif;margin-bottom:12px;padding:6px 0}
+
+/* Date d'offre */
+.date-box{margin-bottom:14px}
+.date-box label{margin-bottom:8px}
+.date-chips{display:flex;flex-wrap:wrap;gap:8px}
+.date-chips button{min-height:36px;font-size:14px;padding:0 12px;background:var(--soft);color:var(--ink)}
+.when{display:flex;align-items:center;gap:6px;font-size:14px;font-weight:700;color:var(--muted)}
+.when .link{min-height:28px;font-size:14px;padding:0 2px}

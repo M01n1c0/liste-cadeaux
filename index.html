@@ -114,9 +114,29 @@
     <h2 id="grp-title">Cadeau commun</h2>
     <p id="grp-hint" class="hint"></p>
     <label id="grp-total-l">Prix total payé en magasin <input id="grp-total" inputmode="decimal" placeholder="Ex. : 120"></label>
+    <div id="grp-date-box" class="date-box">
+      <label>Quand sera-t-il offert ? <input id="grp-date" type="date"></label>
+      <div id="grp-date-chips" class="date-chips"></div>
+    </div>
     <label id="grp-amount-l">Ma participation <input id="grp-amount" inputmode="decimal" placeholder="Laisser vide = part égale"></label>
     <div class="row end">
       <button id="grp-cancel" class="secondary" type="button">Annuler</button>
+      <button class="primary" type="submit">Valider</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Date à laquelle le cadeau sera offert -->
+<dialog id="dlg-date">
+  <form id="form-date" method="dialog">
+    <h2 id="date-title">Quand vas-tu l'offrir ?</h2>
+    <p id="date-hint" class="hint"></p>
+    <div class="date-box">
+      <label>Date <input id="date-input" type="date" required></label>
+      <div id="date-chips" class="date-chips"></div>
+    </div>
+    <div class="row end">
+      <button id="date-cancel" class="secondary" type="button">Annuler</button>
       <button class="primary" type="submit">Valider</button>
     </div>
   </form>

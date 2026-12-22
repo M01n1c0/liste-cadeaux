@@ -5,7 +5,7 @@ import {
   connectAuthEmulator
 } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js";
 import {
-  getFirestore, collection, doc, getDoc, setDoc, updateDoc, deleteDoc, addDoc,
+  getFirestore, collection, doc, getDoc, setDoc, updateDoc, deleteDoc, addDoc, Timestamp,
   query, where, onSnapshot, serverTimestamp, connectFirestoreEmulator,
   arrayUnion, arrayRemove, deleteField, FieldPath
 } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
@@ -35,6 +35,7 @@ import { firebaseConfig, siteTitle } from "./config.js";
   let claims = {};          // giftId -> réservation
   let mine = {};            // vue "Mes achats" : claimId -> { claim, gift }
   let received = {};        // ma liste : cadeaux déjà offerts -> { claim, gift }
+  let receivedSrc = {};     // même chose, par requête
   let hideTaken = false;
   let unsubMembers = null;
   let unsubPanel = [];
@@ -96,6 +97,53 @@ import { firebaseConfig, siteTitle } from "./config.js";
     const m = String(s).replace(/\s/g, "").replace(",", ".").match(/\d+(\.\d+)?/);
     return m ? Math.round(parseFloat(m[0]) * 100) / 100 : null;
   }
+  // ---------- Dates ----------
+  // giveDate = "AAAA-MM-JJ" ; revealAt = minuit UTC du lendemain : le cadeau est
+  // alors révélé automatiquement au destinataire.
+  const pad = n => String(n).padStart(2, "0");
+  const isoLocal = d => d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
+  const todayIso = () => isoLocal(new Date());
+  function revealAtOf(giveDate) {
+    const [y, m, d] = giveDate.split("-").map(Number);
+    return Timestamp.fromMillis(Date.UTC(y, m - 1, d + 1));
+  }
+  const DATE_FMT = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "long" });
+  function niceDate(giveDate) {
+    if (!giveDate) return "";
+    const [y, m, d] = giveDate.split("-").map(Number);
+    const dt = new Date(y, m - 1, d);
+    return DATE_FMT.format(dt) + (y !== new Date().getFullYear() ? " " + y : "");
+  }
+  const isRevealed = c => !!c && (c.status === "given" || (c.revealAt && c.revealAt.toMillis && c.revealAt.toMillis() <= Date.now()));
+  // Les 90 derniers jours (minuit UTC), par paquets de 30, pour retrouver les cadeaux révélés.
+  function pastRevealDays() {
+    const n = new Date(), out = [];
+    for (let i = 0; i < 90; i++) out.push(Timestamp.fromMillis(Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate() - i)));
+    return [out.slice(0, 30), out.slice(30, 60), out.slice(60, 90)];
+  }
+  function nextChristmas() {
+    const n = new Date();
+    const y = (n.getMonth() === 11 && n.getDate() > 25) ? n.getFullYear() + 1 : n.getFullYear();
+    return y + "-12-25";
+  }
+  // Date proposée par défaut : la première que j'ai indiquée pour cette personne.
+  function defaultDateFor(recipientUid) {
+    const pool = [...Object.entries(claims), ...Object.values(mine).map(x => [x.id, x.claim])]
+      .map(([, c]) => c)
+      .filter(c => c && c.byUid === me && c.recipientUid === recipientUid && c.giveDate);
+    pool.sort((a, b) => ((a.updatedAt && a.updatedAt.toMillis && a.updatedAt.toMillis()) || 0) - ((b.updatedAt && b.updatedAt.toMillis && b.updatedAt.toMillis()) || 0));
+    return pool.length ? pool[0].giveDate : "";
+  }
+  function dateChips(box, input, recipientUid) {
+    const opts = [];
+    const def = defaultDateFor(recipientUid);
+    if (def) opts.push(["Comme mes autres cadeaux (" + niceDate(def) + ")", def]);
+    const xmas = nextChristmas();
+    if (xmas !== def) opts.push(["Noël (" + niceDate(xmas) + ")", xmas]);
+    opts.push(["Aujourd'hui", todayIso()]);
+    box.replaceChildren(...opts.map(([t, v]) => h("button", { type: "button", onclick: () => { input.value = v; } }, t)));
+  }
+
   const host = u => { try { return new URL(u).hostname.replace(/^www\./, ""); } catch (e) { return "le site"; } };
 
   let toastTimer;
@@ -232,7 +280,7 @@ import { firebaseConfig, siteTitle } from "./config.js";
   function stopPanel() {
     unsubPanel.forEach(u => u());
     unsubPanel = [];
-    gifts = []; claims = {}; mine = {}; received = {};
+    gifts = []; claims = {}; mine = {}; received = {}; receivedSrc = {};
   }
 
   // ---------- Application ----------
@@ -288,23 +336,28 @@ import { firebaseConfig, siteTitle } from "./config.js";
         gifts = snap.docs.map(d => ({ id: d.id, ...d.data() }));
         renderPanel();
       }, fail));
-      // Une fois offerts, les cadeaux (même les idées secrètes) me sont révélés.
-      unsubPanel.push(onSnapshot(query(collection(db, "claims"), where("recipientUid", "==", me), where("status", "==", "given")), async snap => {
+      // Une fois offerts (ou leur date passée), les cadeaux, même les idées secrètes, me sont révélés.
+      const giftCache = {};
+      const onReveal = key => async snap => {
         const next = {};
         await Promise.all(snap.docs.map(async c => {
-          let gift = received[c.id] && received[c.id].gift;
-          if (!gift) {
+          if (!(c.id in giftCache)) {
             try {
               const g = await getDoc(doc(db, "gifts", c.id));
-              gift = g.exists() ? { id: g.id, ...g.data() } : null;
-            } catch (e) { gift = null; }
+              giftCache[c.id] = g.exists() ? { id: g.id, ...g.data() } : null;
+            } catch (e) { giftCache[c.id] = null; }
           }
-          if (gift) next[c.id] = { claim: c.data(), gift };
+          if (giftCache[c.id]) next[c.id] = { claim: c.data(), gift: giftCache[c.id] };
         }));
         if (selected !== me) return;
-        received = next;
+        receivedSrc[key] = next;
+        received = Object.assign({}, ...Object.values(receivedSrc));
         renderPanel();
-      }, fail));
+      };
+      const base = [collection(db, "claims"), where("recipientUid", "==", me)];
+      unsubPanel.push(onSnapshot(query(...base, where("status", "==", "given")), onReveal("given"), fail));
+      pastRevealDays().forEach((days, i) =>
+        unsubPanel.push(onSnapshot(query(...base, where("revealAt", "in", days)), onReveal("d" + i), fail)));
     } else {
       unsubPanel.push(onSnapshot(query(collection(db, "gifts"), where("recipientUid", "==", id)), snap => {
         gifts = snap.docs.map(d => ({ id: d.id, ...d.data() }));
@@ -393,7 +446,7 @@ import { firebaseConfig, siteTitle } from "./config.js";
       h("div", { class: "panel-head" },
         h("h2", {}, "Ma liste"),
         h("button", { class: "primary add-btn", type: "button", onclick: () => openGift(me) }, "+ Ajouter une idée")),
-      h("p", { class: "intro" }, "Ce qui te ferait plaisir. Pour garder la surprise, tu ne verras pas ce qui est réservé, ni les idées que les autres ajoutent pour toi. Une fois un cadeau offert, il passe dans « Déjà reçus »."),
+      h("p", { class: "intro" }, "Ce qui te ferait plaisir. Pour garder la surprise, tu ne verras pas ce qui est réservé, ni les idées que les autres ajoutent pour toi. Le lendemain du jour où un cadeau t'est offert, il passe tout seul dans « Déjà reçus »."),
       list.length
         ? h("ul", { class: "grid" }, list.map(g => h("li", { class: "gift-card" },
             picture(g),
@@ -415,7 +468,8 @@ import { firebaseConfig, siteTitle } from "./config.js";
   function stateOf(g) {
     const c = claims[g.id];
     if (!c) return "free";
-    return c.status === "bought" || c.status === "given" ? c.status : "reserved";
+    if (isRevealed(c)) return "given";
+    return c.status === "bought" ? "bought" : "reserved";
   }
 
   function poolBlock(g, c) {
@@ -438,10 +492,19 @@ import { firebaseConfig, siteTitle } from "./config.js";
   // Boutons d'avancement pour la personne qui s'en occupe.
   function progressButtons(g, st) {
     if (st === "reserved") return [h("button", { class: "primary", type: "button", onclick: () => setStatus(g, "bought") }, "C'est acheté")];
-    if (st === "bought") return [
-      h("button", { class: "primary", type: "button", onclick: () => setStatus(g, "given") }, "C'est offert"),
-      h("button", { class: "secondary", type: "button", onclick: () => setStatus(g, "reserved") }, "Pas encore acheté")];
-    return [h("button", { class: "secondary", type: "button", onclick: () => setStatus(g, "bought") }, "Pas encore offert")];
+    if (st === "bought") return [h("button", { class: "secondary", type: "button", onclick: () => setStatus(g, "reserved") }, "Pas encore acheté")];
+    return [];
+  }
+  // Ligne « À offrir le … » avec un lien pour changer la date.
+  function whenLine(g, c) {
+    if (!c) return null;
+    const owner = c.byUid === me;
+    const revealed = isRevealed(c);
+    const txt = revealed
+      ? (c.giveDate ? "Offert le " + niceDate(c.giveDate) : "Offert")
+      : c.giveDate ? "À offrir le " + niceDate(c.giveDate) : "Date pas encore choisie";
+    return h("div", { class: "when" }, h("span", {}, txt),
+      owner ? h("button", { class: "link", type: "button", onclick: () => openDate("edit", g) }, c.giveDate ? "changer" : "choisir") : null);
   }
 
   function renderOther(uid) {
@@ -464,7 +527,7 @@ import { firebaseConfig, siteTitle } from "./config.js";
       let ribbon = null;
       const actions = [];
       if (st === "free") {
-        actions.push(h("button", { class: "primary", type: "button", onclick: () => reserveSolo(g) }, "Je m'en occupe"));
+        actions.push(h("button", { class: "primary", type: "button", onclick: () => openDate("solo", g) }, "Je m'en occupe"));
         actions.push(h("button", { class: "green", type: "button", onclick: () => openGroup("create", g) }, "À plusieurs"));
         actions.push(h("button", { class: "link", type: "button", onclick: () => givenDirect(g) }, "Déjà offert"));
       } else if (group) {
@@ -500,6 +563,7 @@ import { firebaseConfig, siteTitle } from "./config.js";
         picture(g, ribbon, secret),
         h("div", { class: "body" },
           giftInfo(g),
+          whenLine(g, c),
           group ? poolBlock(g, c) : null,
           actions.length ? h("div", { class: "actions" }, actions) : null));
     };
@@ -510,7 +574,7 @@ import { firebaseConfig, siteTitle } from "./config.js";
       h("div", { class: "panel-head" },
         h("h2", {}, "Pour " + name),
         h("button", { class: "primary add-btn", type: "button", onclick: () => openGift(uid) }, "+ Suggérer une idée")),
-      h("p", { class: "intro" }, name + " ne voit ni ce qui est réservé, ni les idées que vous ajoutez ici, jusqu'à ce que le cadeau soit offert."),
+      h("p", { class: "intro" }, name + " ne voit ni ce qui est réservé, ni les idées que vous ajoutez ici. Le lendemain de la date prévue, le cadeau lui est révélé."),
       gifts.length ? h("div", { class: "chips" },
         h("span", { class: "chip" }, h("i", { class: "dot", style: "--c:var(--gold)" }), h("b", {}, String(counts.free)), "à prendre"),
         h("span", { class: "chip" }, h("i", { class: "dot", style: "--c:#c27700" }), h("b", {}, String(counts.reserved)), "en cours"),
@@ -562,13 +626,14 @@ import { firebaseConfig, siteTitle } from "./config.js";
             : null);
       });
 
-    const toBuy = all.filter(x => x.claim.byUid === me && (x.claim.status || "reserved") === "reserved");
-    const toGive = all.filter(x => x.claim.byUid === me && x.claim.status === "bought");
-    const done = all.filter(x => x.claim.status === "given");
-    const joined = all.filter(x => x.claim.byUid !== me && x.claim.status !== "given");
+    const done = all.filter(x => isRevealed(x.claim));
+    const live = all.filter(x => !isRevealed(x.claim));
+    const toBuy = live.filter(x => x.claim.byUid === me && x.claim.status !== "bought");
+    const toGive = live.filter(x => x.claim.byUid === me && x.claim.status === "bought");
+    const joined = live.filter(x => x.claim.byUid !== me);
     const card = x => {
       const c = x.claim, g = x.gift;
-      const st = c.status === "bought" || c.status === "given" ? c.status : "reserved";
+      const st = isRevealed(c) ? "given" : c.status === "bought" ? "bought" : "reserved";
       const actions = [];
       if (c.byUid === me && g) actions.push(...progressButtons(g, st));
       if (st === "reserved") {
@@ -580,6 +645,7 @@ import { firebaseConfig, siteTitle } from "./config.js";
         g ? picture(g, ribbon) : h("div", { class: "pic" }, giftArt("#999")),
         h("div", { class: "body" },
           g ? giftInfo(g) : h("span", { class: "g-title" }, "Cadeau retiré de la liste"),
+          g ? whenLine(g, c) : null,
           isGroup(c) ? poolBlock(g || { id: x.id }, c) : null,
           actions.length ? h("div", { class: "actions" }, actions) : null));
     };
@@ -608,12 +674,38 @@ import { firebaseConfig, siteTitle } from "./config.js";
     try { await p; if (ok) toast(ok); }
     catch (err) { toast(err.code === "permission-denied" && denied ? denied : errMsg(err)); }
   }
-  function reserveSolo(g) {
+  function reserveSolo(g, giveDate) {
     return run(setDoc(claimRef(g.id), {
       status: "reserved", byUid: me, recipientUid: g.recipientUid, updatedAt: serverTimestamp(),
-      group: false, people: [me], shares: {}
+      group: false, people: [me], shares: {}, giveDate, revealAt: revealAtOf(giveDate)
     }), "Réservé ! Retrouve-le dans « Mes achats ».", "Quelqu'un vient de le prendre.");
   }
+
+  // Boîte de dialogue de la date : solo (réserver) | edit (changer la date)
+  let dateCtx = null;
+  function openDate(mode, g) {
+    dateCtx = { mode, g };
+    const c = currentClaim(g);
+    $("date-title").textContent = mode === "solo" ? "Quand vas-tu l'offrir ?" : "Date à laquelle il sera offert";
+    $("date-hint").textContent = "Le lendemain de cette date, " + nameOf(g.recipientUid) + " verra le cadeau dans ses cadeaux reçus. Avant, ça reste secret.";
+    $("date-input").value = (c && c.giveDate) || defaultDateFor(g.recipientUid) || "";
+    dateChips($("date-chips"), $("date-input"), g.recipientUid);
+    $("dlg-date").showModal();
+  }
+  $("date-cancel").addEventListener("click", () => $("dlg-date").close());
+  $("form-date").addEventListener("submit", async e => {
+    e.preventDefault();
+    if (!dateCtx) return;
+    const giveDate = $("date-input").value;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(giveDate)) return toast("Choisis une date.");
+    const { mode, g } = dateCtx;
+    $("dlg-date").close();
+    if (mode === "solo") return reserveSolo(g, giveDate);
+    const c = currentClaim(g);
+    const patch = { giveDate, revealAt: revealAtOf(giveDate), updatedAt: serverTimestamp() };
+    if (c && c.status === "given") patch.status = "bought";
+    run(updateDoc(claimRef(g.id), patch), "Date enregistrée : " + niceDate(giveDate) + ".");
+  });
   function setStatus(g, status) {
     return run(updateDoc(claimRef(g.id), { status, updatedAt: serverTimestamp() }),
       status === "bought" ? "Bravo, c'est noté comme acheté !"
@@ -624,7 +716,7 @@ import { firebaseConfig, siteTitle } from "./config.js";
     if (!await confirmBox("Ce cadeau a déjà été offert par toi ? " + nameOf(g.recipientUid) + " le verra dans ses cadeaux reçus.")) return;
     run(setDoc(claimRef(g.id), {
       status: "given", byUid: me, recipientUid: g.recipientUid, updatedAt: serverTimestamp(),
-      group: false, people: [me], shares: {}
+      group: false, people: [me], shares: {}, giveDate: todayIso(), revealAt: revealAtOf(todayIso())
     }), "C'est noté comme offert.", "Quelqu'un s'en occupe déjà.");
   }
   async function unclaim(g, group) {
@@ -653,6 +745,11 @@ import { firebaseConfig, siteTitle } from "./config.js";
     const showTotal = mode === "create" || mode === "total";
     const showAmount = mode !== "total";
     $("grp-total-l").hidden = !showTotal;
+    $("grp-date-box").hidden = mode !== "create";
+    if (mode === "create") {
+      $("grp-date").value = (c && c.byUid === me && c.giveDate) || defaultDateFor(g.recipientUid) || "";
+      dateChips($("grp-date-chips"), $("grp-date"), g.recipientUid);
+    }
     $("grp-amount-l").hidden = !showAmount;
     $("grp-total").value = showTotal ? String((c && c.total) ?? parseAmount(g.price) ?? "").replace(".", ",") : "";
     const myShare = c && c.shares && c.shares[me];
@@ -679,9 +776,12 @@ import { firebaseConfig, siteTitle } from "./config.js";
     const ref = claimRef(g.id);
     let p;
     if (mode === "create") {
+      const giveDate = $("grp-date").value;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(giveDate)) return toast("Indique quand le cadeau sera offert.");
       p = setDoc(ref, {
         status: "reserved", byUid: me, recipientUid: g.recipientUid, updatedAt: serverTimestamp(),
-        group: true, total: total ?? null, people: [me], shares: { [me]: { amount, repaid: false } }
+        group: true, total: total ?? null, people: [me], shares: { [me]: { amount, repaid: false } },
+        giveDate, revealAt: revealAtOf(giveDate)
       });
     } else if (mode === "total") {
       p = updateDoc(ref, { total: total ?? null, updatedAt: serverTimestamp() });

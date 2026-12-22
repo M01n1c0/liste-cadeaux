@@ -34,6 +34,7 @@ import { firebaseConfig, siteTitle } from "./config.js";
   let gifts = [];           // cadeaux affichés
   let claims = {};          // giftId -> réservation
   let mine = {};            // vue "Mes achats" : claimId -> { claim, gift }
+  let received = {};        // ma liste : cadeaux déjà offerts -> { claim, gift }
   let hideTaken = false;
   let unsubMembers = null;
   let unsubPanel = [];
@@ -231,7 +232,7 @@ import { firebaseConfig, siteTitle } from "./config.js";
   function stopPanel() {
     unsubPanel.forEach(u => u());
     unsubPanel = [];
-    gifts = []; claims = {}; mine = {};
+    gifts = []; claims = {}; mine = {}; received = {};
   }
 
   // ---------- Application ----------
@@ -285,6 +286,23 @@ import { firebaseConfig, siteTitle } from "./config.js";
     } else if (id === me) {
       unsubPanel.push(onSnapshot(query(collection(db, "gifts"), where("recipientUid", "==", me), where("addedBy", "==", me)), snap => {
         gifts = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        renderPanel();
+      }, fail));
+      // Une fois offerts, les cadeaux (même les idées secrètes) me sont révélés.
+      unsubPanel.push(onSnapshot(query(collection(db, "claims"), where("recipientUid", "==", me), where("status", "==", "given")), async snap => {
+        const next = {};
+        await Promise.all(snap.docs.map(async c => {
+          let gift = received[c.id] && received[c.id].gift;
+          if (!gift) {
+            try {
+              const g = await getDoc(doc(db, "gifts", c.id));
+              gift = g.exists() ? { id: g.id, ...g.data() } : null;
+            } catch (e) { gift = null; }
+          }
+          if (gift) next[c.id] = { claim: c.data(), gift };
+        }));
+        if (selected !== me) return;
+        received = next;
         renderPanel();
       }, fail));
     } else {
@@ -363,26 +381,41 @@ import { firebaseConfig, siteTitle } from "./config.js";
       btnText ? h("button", { class: "primary", type: "button", onclick }, btnText) : null);
   }
 
-  // Ma liste : je ne vois ni les statuts, ni les idées des autres pour moi.
+  const andList = names => names.length <= 1 ? (names[0] || "") : names.slice(0, -1).join(", ") + " et " + names[names.length - 1];
+  const giversOf = c => andList(peopleOf(c).map(nameOrMe));
+
+  // Ma liste : je ne vois ni les statuts, ni les idées des autres pour moi,
+  // sauf une fois le cadeau offert.
   function renderMine() {
-    const list = gifts.slice().sort((a, b) => ts(a) - ts(b));
+    const list = gifts.filter(g => !received[g.id]).sort((a, b) => ts(a) - ts(b));
+    const got = Object.values(received).sort((a, b) => ts(b.gift) - ts(a.gift));
     return [
       h("div", { class: "panel-head" },
         h("h2", {}, "Ma liste"),
         h("button", { class: "primary add-btn", type: "button", onclick: () => openGift(me) }, "+ Ajouter une idée")),
-      h("p", { class: "intro" }, "Ce qui te ferait plaisir. Pour garder la surprise, tu ne verras pas ce qui est réservé, ni les idées que les autres ajoutent pour toi."),
+      h("p", { class: "intro" }, "Ce qui te ferait plaisir. Pour garder la surprise, tu ne verras pas ce qui est réservé, ni les idées que les autres ajoutent pour toi. Une fois un cadeau offert, il passe dans « Déjà reçus »."),
       list.length
         ? h("ul", { class: "grid" }, list.map(g => h("li", { class: "gift-card" },
             picture(g),
             h("div", { class: "body" }, giftInfo(g), h("div", { class: "actions" }, ownerTools(g, me))))))
-        : emptyBox("Ta liste est vide pour l'instant.", "Ajouter ma première idée", () => openGift(me))
+        : emptyBox("Ta liste est vide pour l'instant.", "Ajouter ma première idée", () => openGift(me)),
+      got.length ? [
+        h("h3", { class: "section-title" }, "Déjà reçus (" + got.length + ")"),
+        h("ul", { class: "grid" }, got.map(x => h("li", { class: "gift-card given" },
+          picture(x.gift, { text: "Reçu", color: "var(--gold)" }, x.gift.addedBy !== me ? "Idée de " + nameOf(x.gift.addedBy) : null),
+          h("div", { class: "body" },
+            giftInfo(x.gift),
+            h("p", { class: "thanks" }, "Offert par " + giversOf(x.claim)),
+            x.gift.addedBy === me ? h("div", { class: "actions" },
+              h("button", { class: "link", type: "button", onclick: () => removeGift(x.gift) }, "Retirer de ma liste")) : null))))
+      ] : null
     ];
   }
 
   function stateOf(g) {
     const c = claims[g.id];
     if (!c) return "free";
-    return c.status === "bought" ? "bought" : "reserved";
+    return c.status === "bought" || c.status === "given" ? c.status : "reserved";
   }
 
   function poolBlock(g, c) {
@@ -402,17 +435,28 @@ import { firebaseConfig, siteTitle } from "./config.js";
       s.missing < -0.009 ? h("div", { class: "warn" }, "Les participations dépassent le prix de " + money(-s.missing) + ".") : null);
   }
 
+  // Boutons d'avancement pour la personne qui s'en occupe.
+  function progressButtons(g, st) {
+    if (st === "reserved") return [h("button", { class: "primary", type: "button", onclick: () => setStatus(g, "bought") }, "C'est acheté")];
+    if (st === "bought") return [
+      h("button", { class: "primary", type: "button", onclick: () => setStatus(g, "given") }, "C'est offert"),
+      h("button", { class: "secondary", type: "button", onclick: () => setStatus(g, "reserved") }, "Pas encore acheté")];
+    return [h("button", { class: "secondary", type: "button", onclick: () => setStatus(g, "bought") }, "Pas encore offert")];
+  }
+
   function renderOther(uid) {
     const name = nameOf(uid);
-    let list = gifts.slice().sort((a, b) => ts(a) - ts(b));
-    const counts = { free: 0, reserved: 0, bought: 0 };
-    list.forEach(g => counts[stateOf(g)]++);
+    const sorted = gifts.slice().sort((a, b) => ts(a) - ts(b));
+    const counts = { free: 0, reserved: 0, bought: 0, given: 0 };
+    sorted.forEach(g => counts[stateOf(g)]++);
+    let list = sorted.filter(g => stateOf(g) !== "given");
+    const given = sorted.filter(g => stateOf(g) === "given");
     if (hideTaken) list = list.filter(g => {
       const c = claims[g.id];
-      return !c || c.byUid === me || peopleOf(c).includes(me) || (isGroup(c) && c.status !== "bought");
+      return !c || c.byUid === me || peopleOf(c).includes(me) || (isGroup(c) && c.status === "reserved");
     });
 
-    const items = list.map(g => {
+    const card = g => {
       const st = stateOf(g), c = claims[g.id];
       const group = isGroup(c);
       const inGroup = c && peopleOf(c).includes(me);
@@ -422,41 +466,43 @@ import { firebaseConfig, siteTitle } from "./config.js";
       if (st === "free") {
         actions.push(h("button", { class: "primary", type: "button", onclick: () => reserveSolo(g) }, "Je m'en occupe"));
         actions.push(h("button", { class: "green", type: "button", onclick: () => openGroup("create", g) }, "À plusieurs"));
+        actions.push(h("button", { class: "link", type: "button", onclick: () => givenDirect(g) }, "Déjà offert"));
       } else if (group) {
-        ribbon = st === "bought"
-          ? { text: "Acheté · commun", color: "var(--ok)" }
+        ribbon = st === "given" ? { text: "Offert · commun", color: "var(--gold)" }
+          : st === "bought" ? { text: "Acheté · commun", color: "var(--ok)" }
           : { text: "Cadeau commun", color: "var(--pine)" };
         if (owner) {
-          if (st !== "bought") actions.push(h("button", { class: "primary", type: "button", onclick: () => setStatus(g, "bought") }, "C'est acheté"));
-          actions.push(h("button", { class: "secondary", type: "button", onclick: () => openGroup("total", g) }, "Prix total"));
+          actions.push(...progressButtons(g, st));
+          if (st === "reserved") actions.push(h("button", { class: "secondary", type: "button", onclick: () => openGroup("total", g) }, "Prix total"));
+          if (st !== "given") actions.push(h("button", { class: "secondary", type: "button", onclick: () => openGroup("mine", g) }, "Ma part"));
+          if (st === "reserved") actions.push(h("button", { class: "link", type: "button", onclick: () => unclaim(g, true) }, "Annuler"));
+        } else if (inGroup && st !== "given") {
           actions.push(h("button", { class: "secondary", type: "button", onclick: () => openGroup("mine", g) }, "Ma part"));
-          if (st === "bought") actions.push(h("button", { class: "secondary", type: "button", onclick: () => setStatus(g, "reserved") }, "Pas encore acheté"));
-          actions.push(h("button", { class: "link", type: "button", onclick: () => unclaim(g, true) }, "Annuler"));
-        } else if (inGroup) {
-          actions.push(h("button", { class: "secondary", type: "button", onclick: () => openGroup("mine", g) }, "Ma part"));
-          actions.push(h("button", { class: "link", type: "button", onclick: () => leaveGroup(g) }, "Me retirer"));
-        } else if (st !== "bought") {
+          if (st === "reserved") actions.push(h("button", { class: "link", type: "button", onclick: () => leaveGroup(g) }, "Me retirer"));
+        } else if (st === "reserved") {
           actions.push(h("button", { class: "green", type: "button", onclick: () => openGroup("join", g) }, "Je participe"));
         }
       } else {
-        ribbon = { text: (st === "bought" ? "Acheté par " : "Réservé par ") + nameOrMe(c.byUid), color: st === "bought" ? "var(--ok)" : "#c27700" };
-        if (owner && st === "reserved") {
-          actions.push(h("button", { class: "primary", type: "button", onclick: () => setStatus(g, "bought") }, "C'est acheté"));
-          actions.push(h("button", { class: "green", type: "button", onclick: () => openGroup("create", g) }, "Passer à plusieurs"));
-          actions.push(h("button", { class: "link", type: "button", onclick: () => unclaim(g) }, "Annuler"));
-        } else if (owner) {
-          actions.push(h("button", { class: "secondary", type: "button", onclick: () => setStatus(g, "reserved") }, "Pas encore acheté"));
+        const label = { reserved: "Réservé par ", bought: "Acheté par ", given: "Offert par " }[st];
+        const color = { reserved: "#c27700", bought: "var(--ok)", given: "var(--gold)" }[st];
+        ribbon = { text: label + nameOrMe(c.byUid), color };
+        if (owner) {
+          actions.push(...progressButtons(g, st));
+          if (st === "reserved") {
+            actions.push(h("button", { class: "green", type: "button", onclick: () => openGroup("create", g) }, "Passer à plusieurs"));
+            actions.push(h("button", { class: "link", type: "button", onclick: () => unclaim(g) }, "Annuler"));
+          }
         }
       }
-      if (g.addedBy === me) actions.push(...ownerTools(g, uid));
+      if (g.addedBy === me && st !== "given") actions.push(...ownerTools(g, uid));
       const secret = g.addedBy !== uid ? "Idée de " + nameOrMe(g.addedBy) + " · secrète" : null;
-      return h("li", { class: "gift-card" + (st === "bought" ? " bought" : "") },
+      return h("li", { class: "gift-card" + (st === "bought" ? " bought" : st === "given" ? " given" : "") },
         picture(g, ribbon, secret),
         h("div", { class: "body" },
           giftInfo(g),
           group ? poolBlock(g, c) : null,
           actions.length ? h("div", { class: "actions" }, actions) : null));
-    });
+    };
 
     const filter = h("input", { type: "checkbox", id: "hide-taken", onchange: e => { hideTaken = e.target.checked; renderPanel(); } });
     filter.checked = hideTaken;
@@ -464,17 +510,21 @@ import { firebaseConfig, siteTitle } from "./config.js";
       h("div", { class: "panel-head" },
         h("h2", {}, "Pour " + name),
         h("button", { class: "primary add-btn", type: "button", onclick: () => openGift(uid) }, "+ Suggérer une idée")),
-      h("p", { class: "intro" }, name + " ne voit ni ce qui est réservé, ni les idées que vous ajoutez ici."),
+      h("p", { class: "intro" }, name + " ne voit ni ce qui est réservé, ni les idées que vous ajoutez ici, jusqu'à ce que le cadeau soit offert."),
       gifts.length ? h("div", { class: "chips" },
         h("span", { class: "chip" }, h("i", { class: "dot", style: "--c:var(--gold)" }), h("b", {}, String(counts.free)), "à prendre"),
         h("span", { class: "chip" }, h("i", { class: "dot", style: "--c:#c27700" }), h("b", {}, String(counts.reserved)), "en cours"),
         h("span", { class: "chip" }, h("i", { class: "dot", style: "--c:var(--ok)" }), h("b", {}, String(counts.bought)), "acheté" + (counts.bought > 1 ? "s" : "")),
+        h("span", { class: "chip" }, h("i", { class: "dot", style: "--c:var(--muted)" }), h("b", {}, String(counts.given)), "offert" + (counts.given > 1 ? "s" : "")),
         h("label", { class: "toggle chip", for: "hide-taken" }, filter, "Masquer ce qui est pris")) : null,
-      items.length
-        ? h("ul", { class: "grid" }, items)
+      list.length
+        ? h("ul", { class: "grid" }, list.map(card))
         : gifts.length
-          ? emptyBox("Tout a déjà été pris !")
-          : emptyBox(name + " n'a encore rien ajouté.", "Suggérer une idée", () => openGift(uid))
+          ? emptyBox(given.length && !hideTaken ? "Tout a été offert !" : "Tout a déjà été pris !")
+          : emptyBox(name + " n'a encore rien ajouté.", "Suggérer une idée", () => openGift(uid)),
+      given.length ? h("details", { class: "given-box" },
+        h("summary", {}, "Déjà offerts (" + given.length + ")"),
+        h("ul", { class: "grid" }, given.map(card))) : null
     ];
   }
 
@@ -512,26 +562,26 @@ import { firebaseConfig, siteTitle } from "./config.js";
             : null);
       });
 
-    const toBuy = all.filter(x => x.claim.byUid === me && x.claim.status !== "bought");
-    const bought = all.filter(x => x.claim.byUid === me && x.claim.status === "bought");
-    const joined = all.filter(x => x.claim.byUid !== me);
+    const toBuy = all.filter(x => x.claim.byUid === me && (x.claim.status || "reserved") === "reserved");
+    const toGive = all.filter(x => x.claim.byUid === me && x.claim.status === "bought");
+    const done = all.filter(x => x.claim.status === "given");
+    const joined = all.filter(x => x.claim.byUid !== me && x.claim.status !== "given");
     const card = x => {
       const c = x.claim, g = x.gift;
-      const st = c.status === "bought" ? "bought" : "reserved";
+      const st = c.status === "bought" || c.status === "given" ? c.status : "reserved";
       const actions = [];
-      if (c.byUid === me && g) {
-        if (st === "reserved") actions.push(h("button", { class: "primary", type: "button", onclick: () => setStatus(g, "bought") }, "C'est acheté"));
-        else actions.push(h("button", { class: "secondary", type: "button", onclick: () => setStatus(g, "reserved") }, "Pas encore acheté"));
+      if (c.byUid === me && g) actions.push(...progressButtons(g, st));
+      if (st === "reserved") {
+        if (c.byUid === me) actions.push(h("button", { class: "link", type: "button", onclick: () => unclaim({ id: x.id }, isGroup(c)) }, "Annuler"));
+        else if (g) actions.push(h("button", { class: "link", type: "button", onclick: () => leaveGroup(g) }, "Me retirer"));
       }
-      if (c.byUid === me) actions.push(h("button", { class: "link", type: "button", onclick: () => unclaim({ id: x.id }, isGroup(c)) }, "Annuler"));
-      else if (g) actions.push(h("button", { class: "link", type: "button", onclick: () => leaveGroup(g) }, "Me retirer"));
-      const ribbon = { text: "Pour " + nameOf(c.recipientUid), color: colorOf(c.recipientUid) };
-      return h("li", { class: "gift-card" + (st === "bought" ? " bought" : "") },
+      const ribbon = { text: (st === "given" ? "Offert à " : "Pour ") + nameOf(c.recipientUid), color: st === "given" ? "var(--gold)" : colorOf(c.recipientUid) };
+      return h("li", { class: "gift-card" + (st === "bought" ? " bought" : st === "given" ? " given" : "") },
         g ? picture(g, ribbon) : h("div", { class: "pic" }, giftArt("#999")),
         h("div", { class: "body" },
           g ? giftInfo(g) : h("span", { class: "g-title" }, "Cadeau retiré de la liste"),
           isGroup(c) ? poolBlock(g || { id: x.id }, c) : null,
-          h("div", { class: "actions" }, actions)));
+          actions.length ? h("div", { class: "actions" }, actions) : null));
     };
     const section = (title, list) => list.length ? [h("h3", { class: "section-title" }, title), h("ul", { class: "grid" }, list.map(card))] : [];
 
@@ -546,8 +596,9 @@ import { firebaseConfig, siteTitle } from "./config.js";
         h("ul", { class: "debts" }, debtRows)
       ] : null,
       section("À acheter (" + toBuy.length + ")", toBuy),
+      section("Acheté, à offrir (" + toGive.length + ")", toGive),
       section("Je participe", joined),
-      section("Déjà acheté", bought)
+      section("Déjà offerts", done)
     ];
   }
 
@@ -565,7 +616,16 @@ import { firebaseConfig, siteTitle } from "./config.js";
   }
   function setStatus(g, status) {
     return run(updateDoc(claimRef(g.id), { status, updatedAt: serverTimestamp() }),
-      status === "bought" ? "Bravo, c'est noté comme acheté !" : "C'est noté.");
+      status === "bought" ? "Bravo, c'est noté comme acheté !"
+      : status === "given" ? "Offert ! " + nameOf(g.recipientUid) + " le verra dans ses cadeaux reçus."
+      : "C'est noté.");
+  }
+  async function givenDirect(g) {
+    if (!await confirmBox("Ce cadeau a déjà été offert par toi ? " + nameOf(g.recipientUid) + " le verra dans ses cadeaux reçus.")) return;
+    run(setDoc(claimRef(g.id), {
+      status: "given", byUid: me, recipientUid: g.recipientUid, updatedAt: serverTimestamp(),
+      group: false, people: [me], shares: {}
+    }), "C'est noté comme offert.", "Quelqu'un s'en occupe déjà.");
   }
   async function unclaim(g, group) {
     const text = group

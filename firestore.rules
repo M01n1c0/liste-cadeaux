@@ -3,7 +3,8 @@ rules_version = '2';
 // Règles de sécurité de la liste de cadeaux.
 // Principe : tout le monde voit tout, SAUF la personne qui reçoit :
 //  - elle ne voit pas les idées que les autres ont ajoutées pour elle ;
-//  - elle ne voit pas qui a réservé, acheté ou participe à ses cadeaux.
+//  - elle ne voit pas qui a réservé, acheté ou participe à ses cadeaux,
+//    jusqu'à ce que le cadeau soit marqué « offert ».
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -53,8 +54,12 @@ service cloud.firestore {
     }
 
     match /gifts/{giftId} {
+      // Une fois offert, la personne qui a reçu le cadeau peut le voir.
       allow read: if isMember()
-        && (resource.data.recipientUid != me() || resource.data.addedBy == me());
+        && (resource.data.recipientUid != me()
+            || resource.data.addedBy == me()
+            || (exists(/databases/$(database)/documents/claims/$(giftId))
+                && get(/databases/$(database)/documents/claims/$(giftId)).data.status == 'given'));
       allow create: if isMember()
         && validGift(request.resource.data)
         && isUser(request.resource.data.recipientUid);
@@ -70,7 +75,7 @@ service cloud.firestore {
     // Cadeau commun : people = participants, shares = { uid: { amount, repaid } }.
     function validClaim(d, giftId) {
       return d.keys().hasOnly(['status', 'byUid', 'recipientUid', 'updatedAt', 'group', 'total', 'people', 'shares'])
-        && d.status in ['reserved', 'bought']
+        && d.status in ['reserved', 'bought', 'given']
         && d.byUid == me()
         && d.recipientUid != me()
         && d.recipientUid == get(/databases/$(database)/documents/gifts/$(giftId)).data.recipientUid
@@ -111,7 +116,8 @@ service cloud.firestore {
       allow read: if isMember()
         && (resource.data.recipientUid != me()
             || resource.data.byUid == me()
-            || me() in resource.data.get('people', []));
+            || me() in resource.data.get('people', [])
+            || resource.data.status == 'given');
       allow create: if isMember() && validClaim(request.resource.data, giftId);
       allow update: if isMember()
         && ((resource.data.byUid == me() && validClaim(request.resource.data, giftId))
